@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ScaleUP: AI image upscaler written in Rust</title>
+<meta name="description" content="ScaleUP is a free AI image upscaler written in Rust: a command line and a desktop app that run Real-ESRGAN-family models on your GPU.">
+<meta property="og:title" content="ScaleUP">
+<meta property="og:description" content="AI image upscaler, written in Rust. Command line and desktop app.">
+<meta property="og:image" content="https://inalto.github.io/scaleup/img/social-card.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="img/icon.png">
+<style>
+  :root {
+    --bg: #f7f8fb; --panel: #ffffff; --text: #151f35; --muted: #55607a;
+    --line: #dfe3ec; --accent: #2f5bd0; --accent-text: #ffffff; --code: #eef1f8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12151c; --panel: #1b1f29; --text: #e8ebf3; --muted: #a2abc0;
+      --line: #2c3240; --accent: #7fa0ff; --accent-text: #0d1220; --code: #232836;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 17px/1.55 "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  }
+  a { color: var(--accent); }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 20px; }
+
+  .hero { background: #2f5bd0; color: #fff; }
+  .hero .wrap { padding-top: 72px; padding-bottom: 72px; }
+  .brand { display: flex; align-items: center; gap: 18px; }
+  .brand svg { width: 60px; height: 60px; flex: none; }
+  h1 { margin: 0; font-size: clamp(44px, 8vw, 72px); line-height: 1; letter-spacing: -1px; }
+  .tag { margin: 26px 0 0; font-size: clamp(22px, 3.4vw, 30px); font-weight: 600; line-height: 1.25; }
+  .lead { margin: 14px 0 0; max-width: 46em; color: rgba(255, 255, 255, .86); }
+  .cta { margin-top: 30px; display: flex; flex-wrap: wrap; gap: 12px; }
+  .btn {
+    display: inline-block; padding: 12px 20px; border-radius: 8px; font-weight: 600;
+    text-decoration: none; border: 2px solid #fff;
+  }
+  .btn.primary { background: #fff; color: #2f5bd0; }
+  .btn.ghost { color: #fff; }
+  .btn:focus-visible, a:focus-visible { outline: 3px solid #ffd76a; outline-offset: 2px; }
+
+  section { padding: 56px 0; }
+  section + section { border-top: 1px solid var(--line); }
+  h2 { margin: 0 0 8px; font-size: 30px; letter-spacing: -.3px; }
+  .sub { margin: 0 0 28px; color: var(--muted); max-width: 44em; }
+
+  .shots { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 22px; }
+  .shots .wide { grid-column: 1 / -1; }
+  figure { margin: 0; }
+  figure a { display: block; }
+  figure img {
+    display: block; width: 100%; height: auto; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--panel);
+  }
+  figcaption { margin-top: 10px; color: var(--muted); font-size: 15px; }
+  figcaption b { color: var(--text); }
+
+  .features { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 18px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 20px; }
+  .card h3 { margin: 0 0 6px; font-size: 19px; }
+  .card p { margin: 0; color: var(--muted); font-size: 16px; }
+
+  pre {
+    margin: 0; padding: 16px 18px; background: var(--code); border: 1px solid var(--line);
+    border-radius: 8px; overflow-x: auto; font: 15px/1.5 "Cascadia Mono", Consolas, Menlo, monospace;
+  }
+  code { font-family: "Cascadia Mono", Consolas, Menlo, monospace; font-size: .92em; }
+  .table { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 16px; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+
+  footer { border-top: 1px solid var(--line); padding: 36px 0 48px; color: var(--muted); font-size: 15px; }
+  footer .wrap { display: flex; flex-wrap: wrap; gap: 20px; align-items: center; justify-content: space-between; }
+  .maker { display: flex; align-items: center; gap: 12px; text-decoration: none; color: inherit; }
+  .maker img { height: 40px; width: auto; display: block; }
+  .logo-dark { display: none; }
+  @media (prefers-color-scheme: dark) { .logo-light { display: none; } .logo-dark { display: block; } }
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="wrap">
+    <div class="brand">
+      <svg viewBox="0 0 92 92" aria-hidden="true">
+        <rect x="5" y="5" width="82" height="82" fill="none" stroke="#fff" stroke-width="6"/>
+        <rect x="5" y="55" width="32" height="32" fill="#fff"/>
+      </svg>
+      <h1>ScaleUP</h1>
+    </div>
+    <p class="tag">AI image upscaler, written in Rust</p>
+    <p class="lead">A command line and a desktop app that run Real-ESRGAN-family super-resolution models on your
+      GPU, with a CPU fallback. Free software under the AGPL-3.0-or-later license.</p>
+    <div class="cta">
+      <a class="btn primary" href="https://github.com/inalto/scaleup/releases/latest">Download</a>
+      <a class="btn ghost" href="https://github.com/inalto/scaleup">Source on GitHub</a>
+      <a class="btn ghost" href="https://github.com/inalto/scaleup/blob/main/docs/USER_GUIDE.md">User guide</a>
+    </div>
+  </div>
+</header>
+
+<main>
+<section id="screenshots">
+  <div class="wrap">
+    <h2>Screenshots</h2>
+    <p class="sub">The desktop app: pick an image or a folder, choose a model and a scale, and compare the result
+      with the original.</p>
+    <div class="shots">
+      <figure class="wide">
+        <a href="img/done-compare.png"><img src="img/done-compare.png" width="1216" height="839"
+          alt="The ScaleUP window after a run: the original on the left of a draggable split line, the upscaled image on the right."></a>
+        <figcaption><b>Before and after.</b> Drag the split line to compare the result with the original.</figcaption>
+      </figure>
+      <figure>
+        <a href="img/idle.png"><img src="img/idle.png" loading="lazy"
+          alt="The ScaleUP window at start, with the model, scale, format and quality settings in the sidebar."></a>
+        <figcaption><b>Ready.</b> Model, scale, format and quality sit in the sidebar.</figcaption>
+      </figure>
+      <figure>
+        <a href="img/running-batch.png"><img src="img/running-batch.png" loading="lazy"
+          alt="A batch run in progress, with a progress bar in the status bar."></a>
+        <figcaption><b>Batch run.</b> Select a folder to upscale every image in it.</figcaption>
+      </figure>
+      <figure>
+        <a href="img/models-dialog.png"><img src="img/models-dialog.png" loading="lazy"
+          alt="The Models window, listing each model with its type, license and size."></a>
+        <figcaption><b>Models.</b> Each model shows its license; non-commercial ones are marked.</figcaption>
+      </figure>
+      <figure>
+        <a href="img/error-toast.png"><img src="img/error-toast.png" loading="lazy"
+          alt="An error message shown as a toast over the window."></a>
+        <figcaption><b>Errors.</b> A failed run says what went wrong.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<section id="features">
+  <div class="wrap">
+    <h2>What it does</h2>
+    <p class="sub">The same engine sits behind the command line and the app.</p>
+    <div class="features">
+      <div class="card"><h3>Runs on your GPU</h3>
+        <p>ONNX Runtime with CUDA, DirectML or CoreML, or a pure-Rust <code>wgpu</code> backend on Vulkan, Metal
+          and DX12. If the GPU fails to start, the run continues on the CPU.</p></div>
+      <div class="card"><h3>Many model formats</h3>
+        <p>ONNX files, ncnn <code>.param</code>/<code>.bin</code> pairs and PyTorch <code>.pth</code> or
+          <code>.safetensors</code> weights of the supported architectures, with no Python.</p></div>
+      <div class="card"><h3>OpenModelDB built in</h3>
+        <p>Browse, install and verify the models of OpenModelDB from the app or with
+          <code>scaleup hub</code>.</p></div>
+      <div class="card"><h3>Extend the canvas</h3>
+        <p>Add canvas around a picture and fill it with an inpainting model, a mirror, the edge pixels or a
+          plain colour.</p></div>
+      <div class="card"><h3>Works with Upscayl scripts</h3>
+        <p>The command line accepts the same flags as <code>upscayl-bin</code>, so existing scripts keep
+          working.</p></div>
+      <div class="card"><h3>Large images</h3>
+        <p>Images are cut into overlapping tiles, so the whole picture never has to fit in GPU memory.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="start">
+  <div class="wrap">
+    <h2>Quick start</h2>
+    <p class="sub">Download the archive or the installer for your platform, then:</p>
+    <pre><code>scaleup upscale -i in.jpg -o out/ -n realesrgan-x4plus</code></pre>
+    <p class="sub" style="margin-top:16px">The model is downloaded and sha256-verified on first use.
+      <code>scaleup models list</code> prints the catalogue and <code>scaleup devices</code> shows which GPU
+      will be used.</p>
+    <div class="table">
+      <table>
+        <thead><tr><th>OS</th><th>Archive</th><th>Installer</th></tr></thead>
+        <tbody>
+          <tr><td>Windows x64</td><td><code>.zip</code></td><td><code>.msi</code></td></tr>
+          <tr><td>Linux x64</td><td><code>.tar.gz</code></td><td><code>.deb</code></td></tr>
+          <tr><td>macOS, Apple Silicon</td><td><code>.tar.gz</code></td><td><code>.dmg</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div>ScaleUP is free software under the AGPL-3.0-or-later license.<br>
+      A rebuild inspired by <a href="https://github.com/upscayl/upscayl">Upscayl</a>.</div>
+    <a class="maker" href="https://martini-multimedia.net">
+      <span>Made by</span>
+      <img class="logo-light" src="img/martini-multimedia.svg" alt="Martini Multimedia">
+      <img class="logo-dark" src="img/martini-multimedia-white.svg" alt="Martini Multimedia">
+    </a>
+  </div>
+</footer>
+
+</body>
+</html>
