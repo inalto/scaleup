@@ -14,8 +14,9 @@ fn fraction(status: &Status) -> Option<f32> {
     }
 }
 
-/// Returns true when the user asked to open the output folder.
-pub fn show(ui: &mut egui::Ui, st: &AppState, log_open: &mut bool) -> bool {
+/// Returns true when the user asked to open the output folder. `about_open` is set when they
+/// asked for the About window.
+pub fn show(ui: &mut egui::Ui, st: &AppState, log_open: &mut bool, about_open: &mut bool) -> bool {
     let mut open_folder = false;
     ui.horizontal(|ui| {
         if ui
@@ -47,6 +48,13 @@ pub fn show(ui: &mut egui::Ui, st: &AppState, log_open: &mut bool) -> bool {
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .button("About")
+                .on_hover_text("Version, license and who makes ScaleUP")
+                .clicked()
+            {
+                *about_open = true;
+            }
             if matches!(st.status, Status::Done(_)) && ui.button("Open folder").clicked() {
                 open_folder = true;
             }
