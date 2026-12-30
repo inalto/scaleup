@@ -7,6 +7,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- The output keeps the RGB ICC profile embedded in the input (JPEG, PNG and WebP output). It was dropped, so a
+  colour-managed viewer had to guess the colour space of the result (#23).
+
 ## [0.4.1] - 2026-11-24
 
 ### Added

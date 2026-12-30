@@ -25,7 +25,7 @@ pub use error::{Result, ScaleUpError};
 pub use extend::{ExtendOptions, Fill, MarginSpec, Margins, outpaint, pad_canvas};
 pub use facade::{FileJob, Upscaler};
 pub use image32::Image32;
-pub use io::{OutputFormat, load_image, save_image};
+pub use io::{OutputFormat, load_image, load_image_with_icc, save_image, save_image_with_icc};
 pub use pipeline::{CancelToken, Phase, Progress, UpscaleOptions, upscale};
 pub use registry::{
     InpaintLayout, ModelEntry, ModelKind, OutputRange, Registry, ResolvedModel, scale_from_name,
