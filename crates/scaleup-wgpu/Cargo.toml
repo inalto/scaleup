@@ -10,7 +10,7 @@ name = "scaleup_wgpu"
 
 [dependencies]
 scaleup-core = { path = "../scaleup-core" }
-wgpu = "30"
+wgpu = "31"
 pollster = "1"
 bytemuck = { version = "1", features = ["derive"] }
 half = "2"
