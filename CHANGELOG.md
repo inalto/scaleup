@@ -7,6 +7,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- App: an **About** button in the status bar opens a window with the version, the license, the link to the
+  repository and the maker, Martini Multimedia.
+
 ### Fixed
 
 - The output keeps the RGB ICC profile embedded in the input (JPEG, PNG and WebP output). It was dropped, so a

@@ -9,6 +9,7 @@ use crate::paste;
 use crate::state::Mode;
 use crate::state::{AppState, FillChoice, Settings, Status, Step, apply_event, mode_from_path};
 use crate::step_previews::{ErrorFate, PreviewFate, StepPreviews};
+use crate::ui::about::AboutDialog;
 use crate::ui::compare::{CompareView, StageInput};
 use crate::ui::history::{self, HistoryAction, HistoryStrip};
 use crate::ui::hub_dialog::{HubAction, HubDialog};
@@ -33,6 +34,7 @@ pub struct App {
     log_open: bool,
     compare: CompareView,
     models_dialog: ModelsDialog,
+    about: AboutDialog,
     hub_dialog: HubDialog,
     strip: HistoryStrip,
     /// The history steps asked of the worker and not answered yet, and which one is wanted.
@@ -69,6 +71,7 @@ impl App {
             log_open: false,
             compare: CompareView::default(),
             models_dialog: ModelsDialog::default(),
+            about: AboutDialog::default(),
             hub_dialog: HubDialog::default(),
             strip: HistoryStrip::default(),
             previews: StepPreviews::default(),
@@ -585,7 +588,8 @@ impl App {
         let mut open_folder = false;
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.add_space(4.0);
-            open_folder = statusbar::show(ui, &self.state, &mut self.log_open);
+            open_folder =
+                statusbar::show(ui, &self.state, &mut self.log_open, &mut self.about.open);
             ui.add_space(4.0);
         });
         if open_folder {
@@ -698,6 +702,7 @@ impl App {
             }
         });
 
+        self.about.show(&ctx);
         let busy = self.state.status.is_running();
         match self.models_dialog.show(&ctx, &self.registry, busy) {
             Some(DialogAction::Download(id)) => {
@@ -762,6 +767,7 @@ mod tests {
             log_open: false,
             compare: CompareView::default(),
             models_dialog: ModelsDialog::default(),
+            about: AboutDialog::default(),
             hub_dialog: HubDialog::default(),
             strip: HistoryStrip::default(),
             previews: StepPreviews::default(),
@@ -2164,6 +2170,10 @@ mod tests {
                     a.state.status = Status::Done(PathBuf::from(r"C:\out\harbour at night_4x.png"));
                 },
             );
+            render(new(), big, theme, &format!("about-{t}"), |a, c| {
+                with_images(a, c, false);
+                a.about.open = true;
+            });
             render(new(), big, theme, &format!("models-{t}"), |a, c| {
                 with_images(a, c, false);
                 a.models_dialog.open = true;
