@@ -10,7 +10,7 @@ use crate::backend::{
 };
 use crate::extend::{ExtendOptions, Fill, Margins, outpaint, pad_canvas};
 use crate::image32::Image32;
-use crate::io::{OutputFormat, load_image, save_image};
+use crate::io::{OutputFormat, load_image_with_icc, save_image_with_icc};
 use crate::pipeline::{CancelToken, Phase, Progress, UpscaleOptions, upscale};
 use crate::registry::{InpaintLayout, ModelKind, Registry, scale_from_name};
 use crate::resize::{resize_rgba, target_size};
@@ -275,7 +275,8 @@ impl Upscaler {
             return Ok(job.output.clone());
         }
         progress(Progress::Phase(Phase::Loading));
-        let mut image = load_image(&job.input)?;
+        // No step below converts colours, so the output keeps the profile of the input.
+        let (mut image, icc) = load_image_with_icc(&job.input)?;
 
         if let Some(ext) = &job.extend {
             let margins = ext.margins.resolve(image.width(), image.height())?;
@@ -318,7 +319,13 @@ impl Upscaler {
         if let Some(parent) = job.output.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
-        save_image(&job.output, &output, job.format, job.quality)?;
+        save_image_with_icc(
+            &job.output,
+            &output,
+            job.format,
+            job.quality,
+            icc.as_deref(),
+        )?;
         Ok(job.output.clone())
     }
 
@@ -505,6 +512,7 @@ mod tests {
     use crate::backend::DeviceKind;
     use crate::backend::fake::MeanInpainter;
     use crate::extend::MarginSpec;
+    use crate::io::load_image;
     use image::{Rgba, RgbaImage};
 
     fn fixture() -> String {
@@ -630,6 +638,41 @@ mod tests {
         assert_eq!(up.effective_tile(0, 16), 128);
         assert_eq!(up.effective_tile(0, 64), 256);
         assert_eq!(up.effective_tile(300, 64), 300);
+    }
+
+    /// Issue 23: the pixels keep their encoding through a run, so the result keeps the input's
+    /// ICC profile.
+    #[test]
+    fn run_file_keeps_the_icc_profile_of_the_input() {
+        use crate::io::{load_image_with_icc, save_image_with_icc};
+        let dir = tempfile::tempdir().unwrap();
+        let up = cpu_upscaler(dir.path());
+        let model = up.load(&fixture(), &mut |_, _| {}).unwrap();
+        let mut icc = vec![7u8; 588];
+        icc[16..20].copy_from_slice(b"RGB ");
+        let input = dir.path().join("in.jpg");
+        let src = RgbaImage::from_pixel(8, 8, Rgba([80, 120, 160, 255]));
+        save_image_with_icc(&input, &src, OutputFormat::Jpg, 100, Some(&icc)).unwrap();
+        for format in [OutputFormat::Jpg, OutputFormat::Png, OutputFormat::Webp] {
+            let output = dir.path().join(format!("out.{}", format.ext()));
+            let job = FileJob {
+                format,
+                quality: 100,
+                ..job(input.clone(), output.clone())
+            };
+            up.run_file(
+                Some(model.as_ref()),
+                None,
+                &job,
+                &UpscaleOptions::default(),
+                &mut |_| {},
+                &CancelToken::new(),
+            )
+            .unwrap();
+            let (result, kept) = load_image_with_icc(&output).unwrap();
+            assert_eq!(result.dimensions(), (16, 16), "{format:?}");
+            assert_eq!(kept.as_deref(), Some(icc.as_slice()), "{format:?}");
+        }
     }
 
     #[test]
