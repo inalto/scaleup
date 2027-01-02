@@ -7,11 +7,54 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-02
+
+### Added
+
+- Nine more models in the catalogue, 20 in all: `4xNomosWebPhoto_esrgan`, `4xNomosWebPhoto_RealPLKSR`,
+  `4xNomos2_hq_mosr`, `4x-UltraSharpV2_Lite` (non-commercial), `realesr-general-wdn-x4v3`,
+  `2xNomosUni_span_multijpg_ldl`, `2x_Text2HD_RealPLKSR` for text and scans, and the 1x clean-up models
+  `1xDeNoise_realplksr_otf` and `1xDeJPG_realplksr_otf`, which remove noise or JPEG artefacts without
+  enlarging.
+- A 1x model keeps the size of the image: `-s` defaults to the scale of the model, and the app has a
+  **Model** choice in the Size row.
+- An exact output height: `--height <px>` in the CLI and **Height** in the app, next to the width.
+- Sharpening of the result: `--sharpen 0..100` in the CLI and a **Sharpen** slider in the app. Off by default.
+- Every catalogue model says what it is good for, in the app and in `scaleup models list`.
+- App: the line under the settings gives the size of the result before the run, and the status bar shows the
+  progress with the time left. The window title shows the percentage.
+- App: keys for the before/after view (`0` fit, `1` 1:1, `+`/`-` zoom, hold `B` for the original, Left/Right
+  for the split), Ctrl+Shift+O to open a folder, and a list of the shortcuts in the About window.
+- App: pasted images are saved in `Pictures/ScaleUP`; the history has **Show in folder**.
+- macOS: the release build signs the app with a Developer ID certificate and has it notarized by Apple when
+  the signing secrets are set in the repository (see `packaging/SIGNING.md`). Without them it is signed
+  ad hoc as before, and the build says so.
+
+### Changed
+
+- App: the sidebar is reworded and reordered. **Open image...** and **Open folder...**, one **Size** row
+  (`2x 3x 4x Model`, `Width Height None`), an **Extend canvas** checkbox, **Save to** in Output. Errors stay
+  on screen until dismissed, deleting a model asks for confirmation, and the contrast of the text is higher
+  in both themes.
+- RealPLKSR models are run with blended tiles, so the seams between tiles no longer show.
+- OpenModelDB: a model that cannot run (fixed input size, more than one input, not RGB, an archive in place
+  of a model file) is refused on download with the reason, instead of failing at the first run. ONNX files
+  with float16 input and output are accepted.
+
 ### Fixed
 
 - An image that takes more than one tile no longer comes out different along its four borders than the same
   image in one tile. Border tiles were given mirrored pixels from outside the image; they now end where the
   image ends, as in a whole-image run.
+- A model whose name contains a number followed by `x` inside a word (`flux1...`) is no longer taken for a
+  1x model.
+
+### Notes
+
+- From the review of [RePixel](https://github.com/juansebsol/re-pixel): the exact output size, the
+  sharpening and the clean-up models come from there. Its generative (diffusion) upscalers are not included:
+  they need several gigabytes of weights and a different runtime.
+- The app is still in English only.
 
 ## [0.5.0] - 2026-12-30
 
@@ -180,7 +223,8 @@ Not published as a release; its content shipped in 0.2.0.
 - Model registry: embedded catalogue (`models/manifest.json`), sha256-verified cancellable
   downloads, bundled license texts, import of ncnn model folders.
 
-[Unreleased]: https://github.com/inalto/scaleup/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/inalto/scaleup/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/inalto/scaleup/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/inalto/scaleup/releases/tag/v0.5.0
 [0.4.1]: https://github.com/inalto/scaleup/releases/tag/v0.4.1
 [0.4.0]: https://github.com/inalto/scaleup/releases/tag/v0.4.0

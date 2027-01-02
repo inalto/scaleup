@@ -3999,7 +3999,7 @@ dependencies = [
 
 [[package]]
 name = "scaleup-app"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "arboard",
  "dirs",
@@ -4018,7 +4018,7 @@ dependencies = [
 
 [[package]]
 name = "scaleup-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -4035,7 +4035,7 @@ dependencies = [
 
 [[package]]
 name = "scaleup-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "dirs",
  "half",
@@ -4053,7 +4053,7 @@ dependencies = [
 
 [[package]]
 name = "scaleup-wgpu"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytemuck",
  "half",

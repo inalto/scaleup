@@ -19,8 +19,10 @@ scaleup --version
 | `-o` | output file or folder. A folder (existing, or ending in `/`) is created and files are named `<stem>_scaleup_<s>x_<model>.<ext>`; a single-file target needs an existing parent directory | `-o out/` |
 | `-n` | model id from the catalogue, or a path to an `.onnx` file (relative to the CWD) | `-n realesrgan-x4plus` |
 | `-m` | models directory (default `SCALEUP_MODELS_DIR`, else the user data dir) | `-m D:\models` |
-| `-s` | output scale 2..4 (default: the model scale) | `-s 2` |
+| `-s` | output scale 2..4 (default: the scale of the model, 1x models included) | `-s 2` |
 | `-w` | output width in pixels, overrides `-s` | `-w 3840` |
+| `--height` | output height in pixels, the width follows; overrides `-s`, not with `-w` | `--height 2160` |
+| `--sharpen` | sharpen the result, 0 (off) to 100 | `--sharpen 30` |
 | `-f` | `png`, `jpg` or `webp`; default is the output extension, else `png` | `-f webp` |
 | `-c` | quality 0..100 (default 90) | `-c 80` |
 | `-t` | tile size, `0` = automatic, otherwise at least 32 | `-t 256` |
