@@ -122,7 +122,7 @@ pub trait Backend: Send + Sync {
 
 pub trait Model: Send + Sync {
     fn scale(&self) -> u32;
-    /// Input sides must be a multiple of this; tiles are reflect-padded up to it. Default 4.
+    /// Input sides must be a multiple of this; the image is reflect-padded up to it. Default 4.
     fn input_multiple(&self) -> u32 {
         4
     }

@@ -49,7 +49,7 @@ Lower it (`-t 256`, `-t 128`) when the run fails with an out-of-memory error, wh
 with other work, or when a large tile makes the UI stutter. Smaller tiles cost a little speed
 (more overlap is recomputed) and nothing in quality, except for RealPLKSR models without layer norm
 (see [OpenModelDB](#openmodeldb)). Values below 32 are rejected. Images smaller
-than one tile are processed whole with reflect padding.
+than one tile are processed whole.
 
 ## TTA
 
