@@ -99,8 +99,9 @@ A clean-up model on its own gives the same size back, and it is usually followed
 - **Command line:** `scaleup upscale -i noisy.jpg -o clean/ -n 1xDeNoise_realplksr_otf` writes
   `clean/noisy_scaleup_1x_1xDeNoise_realplksr_otf.png`; then
   `scaleup upscale -i clean/noisy_scaleup_1x_1xDeNoise_realplksr_otf.png -o out/ -n realesrgan-x4plus`.
-- **App:** choose the clean-up model, leave **Size** on **Model** and press Start. On the new history step press
-  **Use as input**, choose the upscaling model, and press Start.
+- **App:** choose the clean-up model, leave **Size** on **Model** and press **Upscale**. On the new history step press
+  **Use as input**, choose the upscaling model, and press **Upscale** again. The button reads **Download and
+  upscale** while the chosen model is not downloaded yet.
 
 With a width, a height or a 2×, 3×, 4× size, a clean-up model is resampled to that size and the app shows a note
 that it does not enlarge; choose **Model** to keep the image's size.
@@ -215,8 +216,9 @@ other: `photo_scaleup_ext_<fill>.png` with `scaleup extend`, and
 **In the app**, the sidebar has an **Extend canvas** section. Its **Extend canvas** checkbox turns the feature on, so that the canvas is added before upscaling. Choose **Pixels**, **Percent** or **Aspect**. Pixels and percent take
 one value for all sides (**Same on every side**) or one value per side. Aspect offers 1:1, 4:3,
 3:2, 16:9 and 9:16, or a custom ratio. **Fill** offers AI (inpainting), Mirror, Edge pixels,
-Colour and Transparent. The AI fill shows the model picker. When the chosen inpainting model is
-not downloaded yet, the Start button says **Download and upscale**, **Download and extend** when nothing is upscaled, or **Download, extend and upscale** when both run. Under **Output**, the **Size** row has a **None** choice: the image is only extended, nothing is
+Colour and Transparent. The AI fill shows the model picker. When a model that the run
+needs is not downloaded yet, the Start button says **Download, extend and upscale**, or **Download and extend** when
+nothing is upscaled. Under **Output**, the **Size** row has a **None** choice: the image is only extended, nothing is
 upscaled, and the Start button reads **Extend**.
 
 The **Extend only** button in the Extend canvas section does the same without touching the Size row: it
@@ -442,7 +444,7 @@ known.
 
 ## Keyboard and mouse
 
-On macOS, Option replaces Alt and Command replaces Ctrl. The **About** window lists the same keys under
+On macOS, Option replaces Alt and Command replaces Ctrl. The **About** window lists most of them under
 **Keyboard shortcuts**.
 
 | Keys | What it does |
@@ -454,7 +456,7 @@ On macOS, Option replaces Alt and Command replaces Ctrl. The **About** window li
 | Esc | Closes an open menu first, and cancels a number being typed. Else it stops a run in progress; with no run it closes the front window: the OpenModelDB browser (or its recommendations), then About, then Models |
 | Alt+Left, or Ctrl+Z | Previous history step |
 | Alt+Right, Ctrl+Shift+Z, or Ctrl+Y | Next history step |
-| + or - (also `=`, and Shift with `+`) | Zoom in or out in the before/after view |
+| + or - (also `=`, and Shift with `+`) | Zoom the picture or the planned canvas in or out (pointer over it, or it has the focus) |
 | 0 | Fit the picture to the window |
 | 1 | Show the picture at 1:1 |
 | Hold B | Show the "before" picture while the key is held |
@@ -468,7 +470,7 @@ With the mouse:
 
 - Drag the split line to move it. Drag elsewhere on the picture to pan when it is zoomed in, or when there is no
   result to compare. Right-drag and middle-drag always pan.
-- The scroll wheel zooms around the pointer. Double-click switches between fit and 1:1.
+- The scroll wheel zooms around the pointer. Double-click on the before/after view switches between fit and 1:1.
 - Drag a handle of the planned canvas to add or take away canvas: Shift moves all four sides by the same amount, and
   Alt moves the opposite side by the same amount. Many Linux window managers use Alt+drag to move the window; use
   Shift there, or type the values in the sidebar.
