@@ -1,10 +1,16 @@
 name: ci
 
+# A branch is tested through its pull request, main on every push. Running both events for one
+# commit doubled the jobs, and the second macOS job waited for a runner until it was cancelled.
 on:
   push:
-    branches: ["**"]
-    tags-ignore: ["v*"]
+    branches: [main]
   pull_request:
+
+# A newer commit on a pull request replaces the run of the older one; runs on main all finish.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
