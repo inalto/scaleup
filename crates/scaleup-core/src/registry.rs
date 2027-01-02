@@ -598,8 +598,8 @@ fn download_verified(
 }
 
 /// Upscayl's rule: `x2`/`2x` → 2, `x3`/`3x` → 3, anything else → 4 (case-insensitive), plus
-/// `x1`/`1x` → 1 for restoration models, where the 1 is a number of its own and the name says no
-/// 4.
+/// `x1`/`1x` → 1 for restoration models, where the 1 is a number of its own, the `x` of `x1` does
+/// not end a word (`flux1`) and the name says no 4.
 pub fn scale_from_name(name: &str) -> u32 {
     let n = name.to_ascii_lowercase();
     let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
@@ -612,8 +612,13 @@ pub fn scale_from_name(name: &str) -> u32 {
     } else if n
         .match_indices("1x")
         .any(|(i, _)| !digit(n[..i].chars().next_back()))
-        || n.match_indices("x1")
-            .any(|(i, _)| !digit(n[i + 2..].chars().next()))
+        || n.match_indices("x1").any(|(i, _)| {
+            !digit(n[i + 2..].chars().next())
+                && !n[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric)
+        })
     {
         1
     } else {
@@ -1206,6 +1211,9 @@ mod tests {
         assert_eq!(scale_from_name("model_x16"), 4);
         assert_eq!(scale_from_name("11x-thing"), 4);
         assert_eq!(scale_from_name("4x_net_x1"), 4);
+        // Nor where the x ends a word.
+        assert_eq!(scale_from_name("flux1-sharp"), 4);
+        assert_eq!(scale_from_name("x1-dejpg"), 1);
         assert_eq!(scale_from_name("realesr-general-x4v3"), 4);
     }
 

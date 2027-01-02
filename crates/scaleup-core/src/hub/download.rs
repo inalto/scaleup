@@ -631,6 +631,10 @@ pub fn install(
 /// What to try when the ONNX file of `card` cannot run and it has a PyTorch file too. (Where this
 /// machine runs that file as it is and can download it, [`pick_resource`] already takes it.)
 fn pytorch_hint(card: &ModelCard) -> String {
+    // Conversion takes RGB models only.
+    if card.in_ch != 3 || card.out_ch != 3 {
+        return String::new();
+    }
     if pick_pytorch(card).is_some() {
         format!(
             ". Its PyTorch file can be converted instead: `scaleup hub install {} --convert` (needs Python)",
@@ -1655,6 +1659,18 @@ mod tests {
         assert!(msg.contains("hub install 4x-Test --convert"), "{msg}");
         assert_eq!(leftovers(dir.path()), ["4x-Test.onnx"]);
         assert_eq!(std::fs::read(&m.file).unwrap(), good);
+
+        // No advice to convert what the conversion refuses.
+        let gray = ModelCard {
+            out_ch: 1,
+            ..c.clone()
+        };
+        let http = Fake::with(vec![resp(&fixed, binary)]);
+        let msg = install(&gray, dir.path(), &onnx_caps(), &http, &mut |_, _| {})
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("input size is fixed"), "{msg}");
+        assert!(!msg.contains("--convert"), "{msg}");
 
         let src = dir.path().join("fixed.onnx");
         std::fs::write(&src, &fixed).unwrap();
