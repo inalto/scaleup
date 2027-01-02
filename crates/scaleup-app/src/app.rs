@@ -417,6 +417,7 @@ impl App {
             }
             HubAction::Remove(id) => self.send(UiMsg::HubRemove(id)),
             HubAction::Thumbs(id) => self.send(UiMsg::HubThumbs(id)),
+            HubAction::Use(id) => self.state.settings.model_id = id,
         }
     }
 
