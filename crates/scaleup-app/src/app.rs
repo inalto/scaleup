@@ -586,10 +586,26 @@ impl App {
 
         let busy_now = self.state.status.is_running();
         let mut open_folder = false;
+        // A result that is the step on screen has its own button in the history strip.
+        let show_folder = match &self.state.status {
+            Status::Done(path) => self
+                .state
+                .history
+                .shown()
+                .and_then(|at| self.state.history.steps().get(at))
+                .is_none_or(|step| &step.output != path),
+            _ => false,
+        };
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.add_space(4.0);
-            open_folder =
-                statusbar::show(ui, &self.state, &mut self.log_open, &mut self.about.open);
+            open_folder = statusbar::show(
+                ui,
+                &self.state,
+                &mut self.log_open,
+                &mut self.about.open,
+                show_folder,
+                None,
+            );
             ui.add_space(4.0);
         });
         if open_folder {
@@ -934,7 +950,7 @@ mod tests {
             "Forward",
             "Use as input",
             "Restore settings",
-            "Open folder",
+            "Show in folder",
             "Remove",
         ] {
             harness.get_by_label(name);

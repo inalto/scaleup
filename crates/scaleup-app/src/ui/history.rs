@@ -7,7 +7,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{self, Color32, Key, Modifiers, Rect, Stroke, TextureHandle, Vec2, pos2, vec2};
+use eframe::egui::{
+    self, Color32, Key, KeyboardShortcut, ModifierNames, Modifiers, Rect, Stroke, TextureHandle,
+    Vec2, pos2, vec2,
+};
 
 use crate::state::{History, Step};
 use crate::ui::theme;
@@ -70,17 +73,22 @@ pub fn nav_for(modifiers: Modifiers, key: Key) -> Option<Nav> {
 }
 
 /// The hover text of the Back or Forward button, with its shortcuts as this system names the keys.
+/// Names, never symbols (`ctx.format_shortcut` draws arrows on macOS, which UI text must not have).
 pub fn nav_hint(nav: Nav, mac: bool) -> String {
-    let (alt, ctrl) = if mac {
-        ("Option", "Cmd")
-    } else {
-        ("Alt", "Ctrl")
-    };
+    let keys =
+        |modifiers, key| KeyboardShortcut::new(modifiers, key).format(&ModifierNames::NAMES, mac);
     match nav {
-        Nav::Back => format!("Previous step ({alt}+Left or {ctrl}+Z)"),
-        Nav::Forward => {
-            format!("Next step ({alt}+Right, {ctrl}+Shift+Z or {ctrl}+Y)")
-        }
+        Nav::Back => format!(
+            "Previous step ({} or {})",
+            keys(Modifiers::ALT, Key::ArrowLeft),
+            keys(Modifiers::COMMAND, Key::Z)
+        ),
+        Nav::Forward => format!(
+            "Next step ({}, {} or {})",
+            keys(Modifiers::ALT, Key::ArrowRight),
+            keys(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z),
+            keys(Modifiers::COMMAND, Key::Y)
+        ),
     }
 }
 
@@ -281,6 +289,7 @@ impl HistoryStrip {
     ) -> Option<HistoryAction> {
         let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
         let mut action = None;
+        let compact = ui.available_width() < COMPACT_BELOW;
         ui.add_enabled_ui(!running, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = GAP;
@@ -293,17 +302,14 @@ impl HistoryStrip {
                     action = Some(HistoryAction::Forward);
                 }
                 // The actions and the count keep their width; the thumbnails get the rest.
-                let actions = ActionsLayout::measure(ui);
+                let actions = ActionsLayout::measure(ui, compact);
                 let count_font = egui::TextStyle::Body.resolve(ui.style());
-                let count_w = ["30 of 30", "30 steps"]
-                    .map(|t| text_width(ui, t, count_font.clone()))
-                    .into_iter()
-                    .fold(0.0, f32::max);
+                let count_w = text_width(ui, &count_text(history), count_font).ceil();
                 // Before the actions and before the count: item spacing, a space, item spacing.
                 let right = actions.width() + count_w + 6.0 * GAP;
                 let thumbs_w = (ui.available_width() - right).max(THUMB_MIN_WIDTH);
                 ui.add_space(GAP);
-                ui.allocate_ui(vec2(thumbs_w, THUMB_HEIGHT), |ui| {
+                ui.allocate_ui(vec2(thumbs_w, THUMB_HEIGHT + 2.0 * RING), |ui| {
                     if let Some(i) = self.thumbnails(ui, history, thumbs_w) {
                         action = Some(HistoryAction::Go(i));
                     }
@@ -319,7 +325,7 @@ impl HistoryStrip {
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
                         let text = egui::RichText::new(count_text(history)).weak();
-                        ui.add(egui::Label::new(text).selectable(false))
+                        ui.add(egui::Label::new(text).selectable(false).extend())
                             .on_hover_text(
                                 "The step on screen, and how many steps this session has",
                             );
@@ -340,21 +346,26 @@ impl HistoryStrip {
             .max_width(width)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    for (i, step) in history.steps().iter().enumerate() {
-                        let texture = self.thumbs.get(&step.output);
-                        let resp = step_thumb(ui, i, step, texture, mark(history, i));
-                        if history.at() == Some(i) && scroll {
-                            resp.scroll_to_me_animation(
-                                Some(egui::Align::Center),
-                                egui::style::ScrollAnimation::none(),
-                            );
+                // Room around the thumbnails for the focus ring, which the scroll area would cut.
+                let around = egui::Frame::new().inner_margin(RING as i8);
+                let row = egui::Layout::left_to_right(egui::Align::Center);
+                around.show(ui, |ui| {
+                    ui.with_layout(row, |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for (i, step) in history.steps().iter().enumerate() {
+                            let texture = self.thumbs.get(&step.output);
+                            let resp = step_thumb(ui, i, step, texture, mark(history, i));
+                            if history.at() == Some(i) && scroll {
+                                resp.scroll_to_me_animation(
+                                    Some(egui::Align::Center),
+                                    egui::style::ScrollAnimation::none(),
+                                );
+                            }
+                            if resp.clicked() {
+                                clicked = Some(i);
+                            }
                         }
-                        if resp.clicked() {
-                            clicked = Some(i);
-                        }
-                    }
+                    })
                 });
             });
         if scroll {
@@ -368,6 +379,10 @@ impl HistoryStrip {
 const GAP: f32 = 6.0;
 /// Height of an action button; two of them and the gap fill a thumbnail's height.
 const ACTION_HEIGHT: f32 = 24.0;
+/// How far the focus ring reaches outside a thumbnail or a chevron.
+const RING: f32 = 3.0;
+/// A strip narrower than this keeps "Use as input" and puts the other actions in a menu.
+const COMPACT_BELOW: f32 = 700.0;
 
 /// The actions on the current step, in two columns of two: label, hover text, action.
 const ACTIONS: [[(&str, &str, HistoryAction); 2]; 2] = [
@@ -378,7 +393,7 @@ const ACTIONS: [[(&str, &str, HistoryAction); 2]; 2] = [
             HistoryAction::UseAsInput,
         ),
         (
-            "Open folder",
+            "Show in folder",
             "Open the folder this result was saved in",
             HistoryAction::OpenFolder,
         ),
@@ -397,28 +412,40 @@ const ACTIONS: [[(&str, &str, HistoryAction); 2]; 2] = [
     ],
 ];
 
+/// The name of the menu a narrow strip has.
+const MORE: &str = "More";
+
 /// The width of each column of action buttons, from their labels in the button font.
 struct ActionsLayout {
     columns: [f32; 2],
+    /// One column: "Use as input" over the menu with the rest.
+    compact: bool,
 }
 
 impl ActionsLayout {
-    fn measure(ui: &egui::Ui) -> Self {
+    fn measure(ui: &egui::Ui, compact: bool) -> Self {
         let font = egui::TextStyle::Button.resolve(ui.style());
         let pad = ui.spacing().button_padding.x * 2.0;
-        let column = |c: &[(&str, &str, HistoryAction); 2]| {
+        let column = |c: &[&str]| {
             c.iter()
-                .map(|(text, ..)| text_width(ui, text, font.clone()) + pad)
+                .map(|text| text_width(ui, text, font.clone()) + pad)
                 .fold(0.0, f32::max)
                 .ceil()
         };
-        Self {
-            columns: [column(&ACTIONS[0]), column(&ACTIONS[1])],
-        }
+        let columns = if compact {
+            [column(&[ACTIONS[0][0].0, MORE]), 0.0]
+        } else {
+            ACTIONS.map(|c| column(&c.map(|(text, ..)| text)))
+        };
+        Self { columns, compact }
     }
 
     fn width(&self) -> f32 {
-        self.columns[0] + GAP + self.columns[1]
+        if self.compact {
+            self.columns[0]
+        } else {
+            self.columns[0] + GAP + self.columns[1]
+        }
     }
 }
 
@@ -431,8 +458,8 @@ fn text_width(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 {
         .x
 }
 
-/// The actions on the step on screen, two by two, in the panel's plain button style; disabled
-/// while no step is on screen (`on_step` false).
+/// The actions on the step on screen, two by two, or "Use as input" and a menu when the strip is
+/// narrow; disabled while no step is on screen (`on_step` false).
 fn step_actions(ui: &mut egui::Ui, layout: &ActionsLayout, on_step: bool) -> Option<HistoryAction> {
     let mut action = None;
     let why = if ui.is_enabled() {
@@ -441,27 +468,67 @@ fn step_actions(ui: &mut egui::Ui, layout: &ActionsLayout, on_step: bool) -> Opt
         "Not while a run is in progress"
     };
     let gap_y = THUMB_HEIGHT - 2.0 * ACTION_HEIGHT;
-    for (column, width) in ACTIONS.iter().zip(layout.columns) {
+    let column = |ui: &mut egui::Ui, width: f32, add: &mut dyn FnMut(&mut egui::Ui)| {
         ui.allocate_ui_with_layout(
             vec2(width, THUMB_HEIGHT),
             egui::Layout::top_down_justified(egui::Align::Min),
             |ui| {
                 ui.spacing_mut().item_spacing.y = gap_y;
-                for (text, hover, a) in column {
-                    let button = egui::Button::new(*text).min_size(vec2(width, ACTION_HEIGHT));
-                    let resp = ui.add_enabled(on_step, button);
-                    if resp
-                        .on_hover_text(*hover)
-                        .on_disabled_hover_text(why)
-                        .clicked()
-                    {
-                        action = Some(*a);
-                    }
-                }
+                add(ui);
             },
         );
+    };
+    let mut button = |ui: &mut egui::Ui, (text, hover, a): (&str, &str, HistoryAction), width| {
+        let button = egui::Button::new(text).min_size(vec2(width, ACTION_HEIGHT));
+        let resp = ui.add_enabled(on_step, button);
+        if resp
+            .on_hover_text(hover)
+            .on_disabled_hover_text(why)
+            .clicked()
+        {
+            action = Some(a);
+        }
+    };
+    if layout.compact {
+        let width = layout.columns[0];
+        let [[use_as_input, folder], [restore, (_, remove_hover, remove)]] = ACTIONS;
+        column(ui, width, &mut |ui| {
+            button(ui, use_as_input, width);
+            ui.add_enabled_ui(on_step, |ui| {
+                ui.menu_button(MORE, |ui| {
+                    let remove = ("Remove from history", remove_hover, remove);
+                    for entry in [restore, folder, remove] {
+                        button(ui, entry, 0.0);
+                    }
+                })
+                .response
+                .on_hover_text("More actions on this step")
+                .on_disabled_hover_text(why);
+            });
+        });
+    } else {
+        for (entries, width) in ACTIONS.into_iter().zip(layout.columns) {
+            column(ui, width, &mut |ui| {
+                for entry in entries {
+                    button(ui, entry, width);
+                }
+            });
+        }
     }
     action
+}
+
+/// The ring of the focused thumbnail or chevron, outside it so that it hides no mark.
+fn focus_ring(ui: &egui::Ui, resp: &egui::Response) {
+    if resp.has_focus() {
+        let color = ui.visuals().selection.stroke.color;
+        ui.painter().rect_stroke(
+            resp.rect.expand(2.0),
+            4.0,
+            Stroke::new(2.0, color),
+            egui::StrokeKind::Middle,
+        );
+    }
 }
 
 /// Back or Forward: a button with a chevron drawn on it (the fonts have no arrow glyphs).
@@ -493,6 +560,7 @@ fn chevron_button(ui: &mut egui::Ui, nav: Nav, enabled: bool, mac: bool) -> egui
                     nav,
                     Stroke::new(2.0, v.fg_stroke.color),
                 );
+                focus_ring(ui, &resp);
             }
             resp
         })
@@ -521,7 +589,7 @@ fn chevron(painter: &egui::Painter, at: egui::Pos2, nav: Nav, stroke: Stroke) {
 }
 
 /// One step's thumbnail: a button showing the result, a 1 px outline, the accent on the step on
-/// screen.
+/// screen, and the focus ring around it.
 fn step_thumb(
     ui: &mut egui::Ui,
     index: usize,
@@ -563,7 +631,7 @@ fn step_thumb(
         }
         let stroke = if mark == Mark::Shown {
             Stroke::new(2.0, theme::ACCENT)
-        } else if resp.hovered() || resp.has_focus() {
+        } else if resp.hovered() {
             Stroke::new(1.0, visuals.widgets.hovered.fg_stroke.color)
         } else if mark == Mark::Visited {
             Stroke::new(1.5, visuals.weak_text_color())
@@ -571,6 +639,12 @@ fn step_thumb(
             Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color)
         };
         painter.rect_stroke(rect, 3.0, stroke, egui::StrokeKind::Inside);
+        // The accent alone is faint on the dark panel: a line in the text colour goes around it.
+        if mark == Mark::Shown {
+            let outer = Stroke::new(1.0, visuals.strong_text_color());
+            painter.rect_stroke(rect, 3.0, outer, egui::StrokeKind::Outside);
+        }
+        focus_ring(ui, &resp);
     }
     resp.on_hover_text(step_hover(step))
 }
@@ -585,6 +659,8 @@ fn fit_inside(image: Vec2, rect: Rect) -> Rect {
 mod tests {
     use super::*;
     use crate::state::Settings;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
     use scaleup_core::Margins;
 
     fn step(n: usize) -> Step {
@@ -647,6 +723,114 @@ mod tests {
         );
         assert!(nav_hint(Nav::Back, true).contains("Option+Left or Cmd+Z"));
         assert!(nav_hint(Nav::Forward, true).contains("Cmd+Y"));
+    }
+
+    /// A strip of three steps, the middle one on screen, in a window `width` wide.
+    fn strip(width: f32) -> Harness<'static, Strip> {
+        let mut history = History::default();
+        for n in 0..3 {
+            history.push(step(n));
+        }
+        history.go(1);
+        let state = Strip {
+            strip: HistoryStrip::default(),
+            history,
+            asked: None,
+        };
+        let mut harness = Harness::builder()
+            .with_size([width, STRIP_HEIGHT])
+            .build_ui_state(
+                |ui, s: &mut Strip| {
+                    if let Some(a) = s.strip.show(ui, &s.history, false) {
+                        s.asked = Some(a);
+                    }
+                },
+                state,
+            );
+        harness.step();
+        harness
+    }
+
+    struct Strip {
+        strip: HistoryStrip,
+        history: History,
+        asked: Option<HistoryAction>,
+    }
+
+    /// The strip of a 900 px window is what the sidebar leaves: about 560 px.
+    #[test]
+    fn a_narrow_strip_puts_the_other_actions_under_more() {
+        for (label, action) in [
+            ("Restore settings", HistoryAction::RestoreSettings),
+            ("Show in folder", HistoryAction::OpenFolder),
+            ("Remove from history", HistoryAction::Remove),
+        ] {
+            let mut h = strip(564.0);
+            h.check_accessibility();
+            h.get_by_label("Use as input");
+            assert!(h.query_by_label(label).is_none(), "{label}");
+            assert!(h.query_by_label("Remove").is_none());
+            h.get_by_label("More").click();
+            h.step();
+            h.step();
+            h.get_by_label(label).click();
+            h.step();
+            assert_eq!(h.state().asked, Some(action));
+        }
+    }
+
+    #[test]
+    fn a_wide_strip_has_the_four_actions() {
+        let h = strip(864.0);
+        for name in [
+            "Use as input",
+            "Show in folder",
+            "Restore settings",
+            "Remove",
+        ] {
+            h.get_by_label(name);
+        }
+        assert!(h.query_by_label("More").is_none());
+        assert!(h.get_by_label("2 of 3").rect().right() <= 864.0);
+    }
+
+    /// The focus ring comes on top of the mark of the step on screen, not instead of it.
+    #[test]
+    fn focus_is_drawn_around_the_step_on_screen_and_the_chevrons() {
+        let mut h = strip(864.0);
+        let s = step(1);
+        for name in [step_name(1, &s), "Back".to_owned()] {
+            h.get_by_label(&name).focus();
+            h.step();
+            h.step();
+            let rect = h.get_by_label(&name).rect();
+            let color = h.ctx.global_style().visuals.selection.stroke.color;
+            let strokes: Vec<(Rect, Stroke)> = h
+                .output()
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Rect(r) => {
+                        // The ring is whole: nothing cuts it.
+                        let whole = c.clip_rect.contains_rect(r.visual_bounding_rect());
+                        whole.then_some((r.rect, r.stroke))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let has = |at: Rect, stroke: Stroke| {
+                strokes
+                    .iter()
+                    .any(|(r, s)| (r.min - at.min).length() < 1.0 && *s == stroke)
+            };
+            assert!(
+                has(rect.expand(2.0), Stroke::new(2.0, color)),
+                "{name}: {strokes:?}"
+            );
+            if name != "Back" {
+                assert!(has(rect, Stroke::new(2.0, theme::ACCENT)), "{strokes:?}");
+            }
+        }
     }
 
     #[test]
