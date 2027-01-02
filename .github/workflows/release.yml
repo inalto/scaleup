@@ -165,6 +165,8 @@ jobs:
     name: macOS bundle
     needs: build
     runs-on: macos-latest
+    # Two notarization waits of at most 45 minutes each.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
 
@@ -179,10 +181,50 @@ jobs:
           name: bin-aarch64-apple-darwin
           path: bin/aarch64-apple-darwin
 
-      - name: Bundle, dmg and archive
+      - name: Make scripts and binaries executable
+        run: chmod +x bin/*/scaleup bin/*/scaleup-app packaging/*.sh
+
+      # With the Apple secrets everything is signed with the Developer ID certificate and notarized.
+      # Without them (forks, dry runs, secrets not added yet) the build is signed ad hoc, with a
+      # warning. `if:` cannot read secrets, so the script decides and sets the `signed` output.
+      - name: Apple signing setup
+        id: apple
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: packaging/macos_signing_setup.sh setup
+
+      - name: Bundle, dmg and archive (ad hoc)
+        if: steps.apple.outputs.signed != 'true'
+        shell: bash
+        run: packaging/bundle_macos.sh "${{ steps.meta.outputs.version }}" bin/aarch64-apple-darwin "" dist
+
+      - name: Bundle, dmg and archive (signed and notarized)
+        if: steps.apple.outputs.signed == 'true'
+        shell: bash
+        env:
+          SCALEUP_SIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          SCALEUP_SIGN_KEYCHAIN: ${{ runner.temp }}/apple/signing.keychain-db
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_PATH: ${{ runner.temp }}/apple/AuthKey.p8
+        run: packaging/bundle_macos.sh "${{ steps.meta.outputs.version }}" bin/aarch64-apple-darwin "" dist
+
+      # Before the verification, which runs the built program: nothing secret is left on disk then.
+      - name: Remove the signing keychain and the API key
+        if: always()
+        shell: bash
+        run: bash packaging/macos_signing_setup.sh cleanup
+
+      - name: Verify signatures and notarization
+        shell: bash
         run: |
-          chmod +x bin/*/scaleup bin/*/scaleup-app packaging/*.sh
-          packaging/bundle_macos.sh "${{ steps.meta.outputs.version }}" bin/aarch64-apple-darwin "" dist
+          packaging/verify_macos.sh "${{ steps.meta.outputs.version }}" "${{ steps.apple.outputs.signed == 'true' && 'developer-id' || 'ad-hoc' }}" dist
           rm -rf dist/ScaleUP.app
 
       - uses: actions/upload-artifact@v7
