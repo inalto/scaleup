@@ -16,7 +16,8 @@ pub struct TileRect {
 /// One unit of tiled work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TileJob {
-    /// Region of the image fed to the model (includes overlap), in image coordinates.
+    /// Keep rect with its overlap, clamped to the image, in image coordinates. The model is fed at
+    /// least this; next to the image border [`run_tiled`] adds more of the image on the inner side.
     pub input: TileRect,
     /// Region to paste back, relative to `input`. All `keep` rects partition the image.
     pub keep: TileRect,
@@ -148,10 +149,10 @@ pub fn reflect_pad(img: &Image32, left: u32, top: u32, right: u32, bottom: u32) 
 /// Runs `model` over `img` tile by tile and stitches the result: cut at the keep rects, or blended
 /// over the overlap when the model [asks for it](Model::blends).
 ///
-/// Every tile is fed as its keep rect plus `overlap` on each side, reflect-padded where it crosses the
-/// image border, so the model always sees full context. An image that fits in one tile is processed
-/// whole. Every model input is then reflect-padded on the right/bottom to a multiple of
-/// [`Model::input_multiple`] (4 by default). `on_tile(done, total)` is called
+/// Every tile is fed as its keep rect plus at least `overlap` on each side, but never past the image
+/// border, so the model treats the border as it does when it gets the whole image. An image that fits
+/// in one tile is processed whole. Input sides are a multiple of [`Model::input_multiple`] (4 by
+/// default); an image whose sides are not is reflect-padded on the right/bottom. `on_tile(done, total)` is called
 /// after each tile; returning `false` aborts with [`ScaleUpError::Cancelled`].
 pub fn run_tiled(
     model: &dyn Model,
@@ -168,17 +169,35 @@ pub fn run_tiled(
     Ok(out)
 }
 
-/// Runs `model` on the window of `img` that `job` describes: its keep rect plus `pad` on every side,
-/// reflected at the image border.
-fn run_job(model: &dyn Model, img: &Image32, job: &TileJob, pad: u32) -> Result<Image32> {
+/// Where the model input for the keep span `k0..k0 + n` starts along one axis, and its length. `len`
+/// is the side of the image and `pad` the context wanted on both sides of the keep span.
+///
+/// The input never reaches outside the image as a whole-image run would see it, which is the image
+/// padded on the right/bottom to `multiple`. At the image border it is moved inwards instead: a
+/// network pads what it is given in its own way (most with zeros), and only when the input ends where
+/// the image ends does it do there what it does to the whole image. Moving keeps the input sizes, and
+/// so the compiled shapes, the same for border and inner tiles.
+fn input_span(k0: u32, n: u32, len: u32, pad: u32, multiple: u32) -> (u32, u32) {
+    let whole = len.next_multiple_of(multiple);
+    let size = (n + 2 * pad).next_multiple_of(multiple).min(whole);
+    (k0.saturating_sub(pad).min(whole - size), size)
+}
+
+/// Runs `model` on the keep rect of `job` with at least `pad` pixels around it, as far as the image
+/// goes (see [`input_span`]). Returns the output and where the keep rect starts in it.
+fn run_job(
+    model: &dyn Model,
+    img: &Image32,
+    job: &TileJob,
+    pad: u32,
+) -> Result<(Image32, u32, u32)> {
     let s = model.scale();
     let multiple = model.input_multiple().max(1);
     let kx = job.input.x + job.keep.x;
     let ky = job.input.y + job.keep.y;
-    // Extra pixels needed to reach the model's multiple go on the right/bottom (reflected).
-    let w = (job.keep.w + 2 * pad).next_multiple_of(multiple);
-    let h = (job.keep.h + 2 * pad).next_multiple_of(multiple);
-    let input = window_reflect(img, kx as i64 - pad as i64, ky as i64 - pad as i64, w, h);
+    let (x0, w) = input_span(kx, job.keep.w, img.width, pad, multiple);
+    let (y0, h) = input_span(ky, job.keep.h, img.height, pad, multiple);
+    let input = window_reflect(img, x0.into(), y0.into(), w, h);
     let result = model.run(&input)?;
     if result.width != w * s || result.height != h * s {
         return Err(ScaleUpError::Model(format!(
@@ -186,7 +205,7 @@ fn run_job(model: &dyn Model, img: &Image32, job: &TileJob, pad: u32) -> Result<
             result.width, result.height
         )));
     }
-    Ok(result)
+    Ok((result, (kx - x0) * s, (ky - y0) * s))
 }
 
 /// Like [`run_tiled`] but hands each finished piece of the output to `sink(piece, x, y)` (output
@@ -213,8 +232,8 @@ pub fn run_tiled_into(
     }
     for (n, job) in jobs.iter().enumerate() {
         let pad = if single { 0 } else { overlap };
-        let result = run_job(model, img, job, pad)?;
-        let kept = result.crop(pad * s, pad * s, job.keep.w * s, job.keep.h * s);
+        let (result, left, top) = run_job(model, img, job, pad)?;
+        let kept = result.crop(left, top, job.keep.w * s, job.keep.h * s);
         let (kx, ky) = (job.input.x + job.keep.x, job.input.y + job.keep.y);
         sink(&kept, kx * s, ky * s);
         if !on_tile(n as u32 + 1, total) {
@@ -330,11 +349,10 @@ fn run_blended_into(
     for (n, job) in jobs.iter().enumerate() {
         let (row, column) = (n / columns, n % columns);
         let (span_x, span_y) = (&xs[column], &ys[row]);
-        let result = run_job(model, img, job, overlap)?;
-        // Where the contributing part starts inside the tile, whose own origin is `pad` before its
-        // keep rect (outside the image at the left and top borders).
-        let tx = (span_x.start + pad - keeps_x[column].0) as usize;
-        let ty = (span_y.start + pad - keeps_y[row].0) as usize;
+        let (result, left, top) = run_job(model, img, job, overlap)?;
+        // Where the contributing part starts inside the tile, whose keep rect is at (left, top).
+        let tx = (span_x.start + left - keeps_x[column].0) as usize;
+        let ty = (span_y.start + top - keeps_y[row].0) as usize;
         let (rw, rh) = (result.width as usize, result.height as usize);
         for c in 0..3 {
             for (y, wy) in span_y.weights.iter().enumerate() {
@@ -583,6 +601,113 @@ mod run_tests {
         for (a, b) in got.data.iter().zip(&want.data) {
             assert!((a - b).abs() < 1e-6);
         }
+    }
+
+    /// Nearest 2× of a lopsided 7x7 blur that takes the pixels outside its input as 0, like the
+    /// zero-padded convolutions of a real network: where the input ends changes the result.
+    struct ZeroPaddedBlur {
+        multiple: u32,
+    }
+
+    impl ZeroPaddedBlur {
+        const RADIUS: i64 = 3;
+    }
+
+    impl Model for ZeroPaddedBlur {
+        fn scale(&self) -> u32 {
+            2
+        }
+
+        fn input_multiple(&self) -> u32 {
+            self.multiple
+        }
+
+        fn run(&self, tile: &Image32) -> Result<Image32> {
+            let (w, h) = (tile.width as i64, tile.height as i64);
+            let r = Self::RADIUS;
+            let mut blurred = Image32::new(tile.width, tile.height);
+            for c in 0..3 {
+                for y in 0..h {
+                    for x in 0..w {
+                        let mut sum = 0.0;
+                        for dy in (-r).max(-y)..=r.min(h - 1 - y) {
+                            for dx in (-r).max(-x)..=r.min(w - 1 - x) {
+                                let weight = (10 + 2 * dx + dy) as f32 / 490.0;
+                                sum += weight * tile.get(c, (x + dx) as u32, (y + dy) as u32);
+                            }
+                        }
+                        blurred.set(c, x as u32, y as u32, sum);
+                    }
+                }
+            }
+            NearestModel { scale: 2 }.run(&blurred)
+        }
+    }
+
+    #[test]
+    fn tiled_equals_whole_up_to_the_image_border() {
+        // Blending uses tile pixels up to half the overlap outside the keep rect, so the overlap
+        // must be twice the radius there.
+        for (w, h, tile, overlap) in [
+            (65, 33, 64, 16),
+            (98, 131, 64, 16),
+            (101, 75, 64, 7),
+            (1, 200, 32, 16),
+            // Larger than a tile in one direction only.
+            (150, 20, 64, 16),
+            (20, 150, 64, 16),
+            // Sides that are a multiple of 16.
+            (112, 80, 64, 16),
+        ] {
+            assert!(i64::from(effective_overlap(tile, overlap) / 2) >= ZeroPaddedBlur::RADIUS);
+            for multiple in [1, 4, 16] {
+                let img = ramp(w, h);
+                // One tile: the whole image, padded to the multiple.
+                let one = w.max(h).max(32);
+                let model = ZeroPaddedBlur { multiple };
+                let whole = run_tiled(&model, &img, one, overlap, &mut |_, _| true).unwrap();
+                if multiple == 1 {
+                    assert_eq!(whole, model.run(&img).unwrap());
+                }
+                let cut = run_tiled(&model, &img, tile, overlap, &mut |_, _| true).unwrap();
+                let blended =
+                    run_tiled(&Blended(model), &img, tile, overlap, &mut |_, _| true).unwrap();
+                for (name, got) in [("cut", cut), ("blended", blended)] {
+                    let worst = got
+                        .data
+                        .iter()
+                        .zip(&whole.data)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        worst < 1e-6,
+                        "{name} {w}x{h} tile {tile}/{overlap} multiple {multiple}: {worst}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Every input the model is given, as (width, height).
+    struct Sizes(std::sync::Mutex<Vec<(u32, u32)>>);
+
+    impl Model for Sizes {
+        fn scale(&self) -> u32 {
+            1
+        }
+
+        fn run(&self, tile: &Image32) -> Result<Image32> {
+            self.0.lock().unwrap().push((tile.width, tile.height));
+            Ok(tile.clone())
+        }
+    }
+
+    #[test]
+    fn border_tiles_are_as_large_as_inner_ones() {
+        // Stride 32, and the last tile keeps 32 as well: one input size for the whole image.
+        let model = Sizes(Default::default());
+        run_tiled(&model, &ramp(160, 128), 64, 16, &mut |_, _| true).unwrap();
+        assert_eq!(*model.0.lock().unwrap(), vec![(64, 64); 20]);
     }
 
     #[test]

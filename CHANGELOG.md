@@ -7,6 +7,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- An image that takes more than one tile no longer comes out different along its four borders than the same
+  image in one tile. Border tiles were given mirrored pixels from outside the image; they now end where the
+  image ends, as in a whole-image run.
+
 ## [0.5.0] - 2026-12-30
 
 ### Added

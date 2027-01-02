@@ -273,9 +273,9 @@ mod tests {
         assert!((mean - input_mean).abs() < 0.1, "{mean} vs {input_mean}");
     }
 
-    /// Away from the image edge (a whole run zero-pads there, tiles see reflected context) tiling
-    /// must not change the result once the overlap covers the receptive radius of the network: 34
-    /// input pixels for this 34-convolution model, and overlap is capped at a quarter tile.
+    /// Up to the image border, tiling must not change the result once the overlap covers the
+    /// receptive radius of the network: 34 input pixels for this 34-convolution model, and overlap
+    /// is capped at a quarter tile.
     #[test]
     fn tiled_equals_whole_within_tolerance() {
         let (Some(b), Some(p)) = (backend(), model_path("upscayl-lite-4x")) else {
@@ -285,11 +285,10 @@ mod tests {
         let img = picture(300, 220);
         let whole = m.run(&img).unwrap();
         let tiled = run_tiled(m.as_ref(), &img, 128, 32, &mut |_, _| true).unwrap();
-        let margin = 40 * 4;
         let mut worst = 0.0f32;
         for c in 0..3 {
-            for y in margin..whole.height - margin {
-                for x in margin..whole.width - margin {
+            for y in 0..whole.height {
+                for x in 0..whole.width {
                     worst = worst.max((whole.get(c, x, y) - tiled.get(c, x, y)).abs());
                 }
             }
@@ -478,12 +477,11 @@ mod tests {
         let img = picture(300, 220);
         let whole = m.run(&img).unwrap();
         let tiled = run_tiled(m.as_ref(), &img, 160, 40, &mut |_, _| true).unwrap();
-        let margin = 40 * 4;
         let mut worst = 0.0f32;
         let mut largest = 0.0f32;
         for c in 0..3 {
-            for y in margin..whole.height - margin {
-                for x in margin..whole.width - margin {
+            for y in 0..whole.height {
+                for x in 0..whole.width {
                     worst = worst.max((whole.get(c, x, y) - tiled.get(c, x, y)).abs());
                     largest = largest.max(whole.get(c, x, y).abs());
                 }

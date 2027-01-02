@@ -34,7 +34,7 @@ The tiled kernel's output is byte-identical to the direct kernel's in all three 
 
 Each tile is pasted as it comes out of the network, so a line can show where two tiles meet unless the overlap covers what the network actually looks at. Each network now asks for the overlap it needs through `Model::preferred_overlap`; `--tile-overlap` overrides it.
 
-Input is three 640×480 crops of two JPEG photographs of a Rio hillside: rock and cloud, dense buildings, clear sky and forest. Each result is compared with a whole-image run of the same model, 8-bit PNG against 8-bit PNG, at tile 256 and leaving out 64 input pixels around the image, where a whole run zero-pads and tiles reflect. Everything comes from `ncnn_tool seams`:
+Input is three 640×480 crops of two JPEG photographs of a Rio hillside: rock and cloud, dense buildings, clear sky and forest. Each result is compared with a whole-image run of the same model, 8-bit PNG against 8-bit PNG, at tile 256 and leaving out 64 input pixels around the image, where a whole run zero-pads and tiles reflected when this was measured (they no longer do). Everything comes from `ncnn_tool seams`:
 
 - **Worst**: largest single channel difference from the whole-image run, anywhere, in 1/255 steps.
 - **Line**: how much that difference jumps across a tile boundary, averaged along 32 output pixels of boundary, and the largest such value. This is the part an eye can see as a line. **Flat** is the same where the picture is flat.
