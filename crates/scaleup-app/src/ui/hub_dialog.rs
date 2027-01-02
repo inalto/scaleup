@@ -1,10 +1,11 @@
 //! The "Browse OpenModelDB" window: search and filters over the catalogue, each model's
 //! readiness on this machine, install / import / convert / remove, the details of a model with
-//! its before/after thumbnails, and "Recommend…". All work happens on the worker.
+//! its before/after thumbnails, and "Help me choose…". All work happens on the worker.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use eframe::egui;
 use egui::Color32;
@@ -31,7 +32,20 @@ pub const CONTENT_TAGS: [&str; 7] = [
 ];
 const ROW_HEIGHT: f32 = 24.0;
 const THUMB_WIDTH: f32 = 160.0;
+/// The amber of the "Manual download" mark. Warning text takes the theme's colour instead.
 const WARN: Color32 = Color32::from_rgb(200, 140, 20);
+/// Why a button that would queue work is disabled.
+pub const BUSY_HOVER: &str = "Wait for the current run or download to finish";
+const LOADING_HOVER: &str = "The catalogue is already loading";
+/// How long "Confirm delete" waits for the second click.
+const CONFIRM_SECONDS: f64 = 4.0;
+const READINESS: [Readiness; 5] = [
+    Readiness::Installed,
+    Readiness::Downloadable,
+    Readiness::ManualDownload,
+    Readiness::NeedsConversion,
+    Readiness::Unsupported,
+];
 
 const CONTENTS: [(Content, &str); 10] = [
     (Content::Any, "Anything"),
@@ -62,12 +76,68 @@ const SPEEDS: [(SpeedPref, &str); 3] = [
 /// What the user asked for this frame; the app sends each to the worker.
 #[derive(Debug, PartialEq, Eq)]
 pub enum HubAction {
-    Refresh { force: bool },
+    Refresh {
+        force: bool,
+    },
     Install(String),
     Convert(String),
-    Import { id: String, file: PathBuf },
+    Import {
+        id: String,
+        file: PathBuf,
+    },
     Remove(String),
     Thumbs(String),
+    /// Make this installed model the one the next run uses.
+    Use(String),
+}
+
+/// The two steps of a delete: the first click arms the button, a second one within
+/// [`CONFIRM_SECONDS`] deletes. One model at a time is armed in a window.
+#[derive(Default)]
+pub struct Confirm(Option<(String, f64)>);
+
+impl Confirm {
+    /// Seconds left for `id` to be confirmed at `now`, if it is armed.
+    fn left(&self, id: &str, now: f64) -> Option<f64> {
+        let (armed, at) = self.0.as_ref()?;
+        let left = CONFIRM_SECONDS - (now - at);
+        (armed == id && left > 0.0).then_some(left)
+    }
+
+    /// A click on the button of `id`: true when it is the second one, which deletes.
+    fn press(&mut self, id: &str, now: f64) -> bool {
+        let second = self.left(id, now).is_some();
+        self.0 = (!second).then(|| (id.to_owned(), now));
+        second
+    }
+
+    /// The "Delete" button of `id`, "Confirm delete" once clicked. True when the model is to be
+    /// deleted now.
+    pub fn delete_button(&mut self, ui: &mut egui::Ui, id: &str, enabled: bool) -> bool {
+        let now = ui.input(|i| i.time);
+        let left = self.left(id, now);
+        // Draw again when the time is up, so the button reads "Delete" again.
+        if let Some(left) = left {
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f64(left));
+        }
+        let text = if left.is_some() {
+            "Confirm delete"
+        } else {
+            "Delete"
+        };
+        let clicked = ui
+            .add_enabled(enabled, egui::Button::new(text))
+            .on_hover_text("Delete this model's file from this computer")
+            .on_disabled_hover_text(BUSY_HOVER)
+            .clicked();
+        if !clicked {
+            return false;
+        }
+        let delete = self.press(id, now);
+        ui.ctx().request_repaint();
+        delete
+    }
 }
 
 /// Badge colour of a license class: green when commercial use is plainly fine, amber when it
@@ -113,6 +183,7 @@ fn readiness_mark(ui: &mut egui::Ui, r: Readiness) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(12.0, 12.0), egui::Sense::hover());
     let (c, colour) = (rect.center(), readiness_colour(r));
     let line = Stroke::new(2.0, colour);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, readiness_label(r)));
     let painter = ui.painter();
     let filled = |points: Vec<egui::Pos2>| Shape::convex_polygon(points, colour, Stroke::NONE);
     match r {
@@ -157,7 +228,9 @@ fn readiness_colour(r: Readiness) -> Color32 {
 
 fn readiness_help(r: Readiness) -> &'static str {
     match r {
-        Readiness::Installed => "Installed: pick it in the model list under From OpenModelDB.",
+        Readiness::Installed => {
+            "Installed: use it here, or pick it in the model list under From OpenModelDB."
+        }
         Readiness::Downloadable => "Runs here; ScaleUP can download it for you.",
         Readiness::ManualDownload => {
             "Runs here, but its file is on a site you have to open in a browser."
@@ -197,6 +270,31 @@ pub fn hub_rows<'a>(
         .map(|m| (m, readiness(m, caps, installed)))
         .filter(|(_, r)| !f.runnable_only || runnable(*r))
         .collect()
+}
+
+/// The chip text of a content tag; the tag stays the stored value.
+fn content_label(tag: &str) -> &str {
+    match tag {
+        "photo" => "Photo",
+        "anime" => "Anime",
+        "cartoon" => "Cartoon",
+        "pixel-art" => "Pixel art",
+        "game-textures" => "Game textures",
+        "text" => "Text",
+        "faces" => "Faces",
+        other => other,
+    }
+}
+
+/// The mark and name of each readiness state, so the marks in the list can be read.
+fn legend(ui: &mut egui::Ui) {
+    ui.horizontal_wrapped(|ui| {
+        for r in READINESS {
+            readiness_mark(ui, r);
+            ui.weak(readiness_label(r));
+            ui.add_space(8.0);
+        }
+    });
 }
 
 fn toggle_in<T: PartialEq>(list: &mut Vec<T>, value: T, on: bool) {
@@ -243,7 +341,7 @@ fn pick_model_file() -> Option<PathBuf> {
 /// Content, goal, speed, the (commercial, runnable) toggles and the installed generation.
 type RecommendKey = (Content, Goal, SpeedPref, (bool, bool), u64);
 
-/// The question and answers of the "Recommend…" window.
+/// The question and answers of the "Help me choose…" window.
 struct RecommendState {
     open: bool,
     content: Content,
@@ -361,12 +459,14 @@ pub struct HubDialog {
     opened_pages: HashSet<String>,
     scroll_to: Option<String>,
     rec: RecommendState,
+    confirm: Confirm,
 }
 
 impl HubDialog {
     /// Opens the window with the installed list of `models_dir`.
     pub fn open_with(&mut self, models_dir: &Path) {
         self.open = true;
+        self.confirm = Confirm::default();
         self.installed = Installed::load(models_dir);
         self.caps = Capabilities::current();
         self.generation += 1;
@@ -374,6 +474,21 @@ impl HubDialog {
         if self.load == CatalogLoad::Failed {
             self.load = CatalogLoad::NotRequested;
         }
+    }
+
+    /// Closes the window in front: the recommendations if they show, else the browser itself.
+    /// Returns whether anything closed.
+    pub fn close_top(&mut self) -> bool {
+        if !self.open {
+            return false;
+        }
+        // The recommendations only show once there is a catalogue.
+        if self.rec.open && self.catalog.is_some() {
+            self.rec.open = false;
+        } else {
+            self.open = false;
+        }
+        true
     }
 
     /// The catalogue request to send now, if any: automatically (`force == false`) only once
@@ -530,13 +645,18 @@ impl HubDialog {
                     .hint_text("Search name, author, tags…")
                     .desired_width(300.0),
             );
-            if ui.button("Recommend…").clicked() {
+            if ui.button("Help me choose…").clicked() {
                 self.rec.open = !self.rec.open;
             }
             let enabled = action_enabled(ActionKind::Refresh, busy, self.loading());
             if ui
                 .add_enabled(enabled, egui::Button::new("Refresh"))
                 .on_hover_text("Fetch the catalogue from openmodeldb.info again")
+                .on_disabled_hover_text(if self.loading() {
+                    LOADING_HOVER
+                } else {
+                    BUSY_HOVER
+                })
                 .clicked()
             {
                 actions.extend(self.catalog_request(true));
@@ -563,7 +683,7 @@ impl HubDialog {
             ui.label("Content");
             for tag in CONTENT_TAGS {
                 let mut on = f.content.iter().any(|t| t == tag);
-                if ui.toggle_value(&mut on, tag).clicked() {
+                if ui.toggle_value(&mut on, content_label(tag)).clicked() {
                     toggle_in(&mut f.content, tag.to_owned(), on);
                 }
             }
@@ -587,6 +707,7 @@ impl HubDialog {
                 .response
                 .labelled_by(label.id);
         });
+        legend(ui);
     }
 
     fn refresh_rows(&mut self, cat: &Catalog, f: &HubFilters) {
@@ -639,9 +760,15 @@ impl HubDialog {
             ui.set_height(ROW_HEIGHT);
             readiness_mark(ui, r).on_hover_text(readiness_label(r));
             let selected = self.selected.as_deref() == Some(card.id.as_str());
+            let name = cut(&card.name, 34);
+            let hover = if name == card.name {
+                card.id.clone()
+            } else {
+                format!("{}\n{}", card.name, card.id)
+            };
             if ui
-                .selectable_label(selected, cut(&card.name, 34))
-                .on_hover_text(&card.id)
+                .selectable_label(selected, name)
+                .on_hover_text(hover)
                 .clicked()
             {
                 self.selected = Some(card.id.clone());
@@ -666,20 +793,8 @@ impl HubDialog {
         actions: &mut Vec<HubAction>,
     ) {
         match r {
-            Readiness::Installed => {
-                ui.add_enabled(false, egui::Button::new("Installed"));
-            }
-            Readiness::Downloadable => {
-                if ui
-                    .add_enabled(
-                        action_enabled(ActionKind::Install, busy, false),
-                        egui::Button::new("Install"),
-                    )
-                    .clicked()
-                {
-                    actions.push(HubAction::Install(card.id.clone()));
-                }
-            }
+            Readiness::Installed => use_button(ui, card, actions),
+            Readiness::Downloadable => install_button(ui, card, busy, actions),
             Readiness::ManualDownload => {
                 if self.opened_pages.contains(&card.id) {
                     self.import_button(ui, card, busy, actions);
@@ -688,37 +803,24 @@ impl HubDialog {
                 }
             }
             Readiness::NeedsConversion => match pytorch_source(card) {
-                PytorchSource::Download => {
-                    if ui
-                        .add_enabled(
-                            action_enabled(ActionKind::Convert, busy, false),
-                            egui::Button::new("Convert"),
-                        )
-                        .on_hover_text(
-                            "Download the PyTorch file and convert it to ONNX with Python",
-                        )
-                        .clicked()
-                    {
-                        actions.push(HubAction::Convert(card.id.clone()));
-                    }
-                }
+                PytorchSource::Download => convert_button(ui, card, busy, actions),
                 PytorchSource::Manual { .. } if self.opened_pages.contains(&card.id) => {
                     self.import_button(ui, card, busy, actions);
                 }
                 PytorchSource::Manual { .. } => self.open_page_button(ui, card),
                 PytorchSource::None => {
-                    ui.add_enabled(false, egui::Button::new("No file"));
+                    ui.weak("No file listed");
                 }
             },
             Readiness::Unsupported => {
-                ui.add_enabled(false, egui::Button::new("Unsupported"));
+                ui.weak("Not supported here");
             }
         }
     }
 
     fn open_page_button(&mut self, ui: &mut egui::Ui, card: &ModelCard) {
         let Some(url) = download_page(card, &self.caps) else {
-            ui.add_enabled(false, egui::Button::new("No download page"));
+            ui.weak("No download page");
             return;
         };
         if ui
@@ -746,6 +848,7 @@ impl HubDialog {
                 egui::Button::new("Import file…"),
             )
             .on_hover_text("Choose the file you downloaded; it is checked against the catalogue")
+            .on_disabled_hover_text(BUSY_HOVER)
             .clicked()
             && let Some(file) = pick_model_file()
         {
@@ -776,7 +879,7 @@ impl HubDialog {
                 ui.weak(&card.id);
                 ui.label(format!("by {} · {}", card.authors().join(", "), card.date));
                 ui.label(format!(
-                    "{}× · {} · {} in, {} out",
+                    "{}× · {} · {} channels in, {} out",
                     card.scale, card.architecture, card.in_ch, card.out_ch
                 ));
                 ui.horizontal_wrapped(|ui| {
@@ -842,7 +945,7 @@ impl HubDialog {
                 if let Some(m) = self.installed.get(&card.id) {
                     if !m.verified {
                         ui.colored_label(
-                            WARN,
+                            ui.visuals().warn_fg_color,
                             "Not verified: OpenModelDB lists no sha256 for this file.",
                         );
                     }
@@ -852,27 +955,15 @@ impl HubDialog {
                             .weak(),
                     );
                 }
-                if ui
-                    .add_enabled(
-                        action_enabled(ActionKind::Remove, busy, false),
-                        egui::Button::new("Remove"),
-                    )
-                    .clicked()
-                {
-                    actions.push(HubAction::Remove(card.id.clone()));
-                }
+                ui.horizontal(|ui| {
+                    use_button(ui, card, actions);
+                    let enabled = action_enabled(ActionKind::Remove, busy, false);
+                    if self.confirm.delete_button(ui, &card.id, enabled) {
+                        actions.push(HubAction::Remove(card.id.clone()));
+                    }
+                });
             }
-            Readiness::Downloadable => {
-                if ui
-                    .add_enabled(
-                        action_enabled(ActionKind::Install, busy, false),
-                        egui::Button::new("Install"),
-                    )
-                    .clicked()
-                {
-                    actions.push(HubAction::Install(card.id.clone()));
-                }
-            }
+            Readiness::Downloadable => install_button(ui, card, busy, actions),
             Readiness::ManualDownload => {
                 if let Some((res, idx)) = pick_resource(card, &self.caps) {
                     let url = &res.urls[idx];
@@ -886,7 +977,7 @@ impl HubDialog {
                         }
                         None => {
                             ui.colored_label(
-                                WARN,
+                                ui.visuals().warn_fg_color,
                                 "The catalogue lists no sha256 for this file: it will be installed unverified.",
                             );
                         }
@@ -901,18 +992,10 @@ impl HubDialog {
             Readiness::NeedsConversion => match pytorch_source(card) {
                 PytorchSource::Download => {
                     ui.label(
-                        "Convert downloads the PyTorch file, checks its sha256 and converts it to ONNX with Python 3, which needs:",
+                        "ScaleUP downloads the PyTorch file, checks its sha256 and converts it to ONNX with Python 3, which needs:",
                     );
                     ui.monospace(PIP_INSTALL);
-                    if ui
-                        .add_enabled(
-                            action_enabled(ActionKind::Convert, busy, false),
-                            egui::Button::new("Convert"),
-                        )
-                        .clicked()
-                    {
-                        actions.push(HubAction::Convert(card.id.clone()));
-                    }
+                    convert_button(ui, card, busy, actions);
                 }
                 PytorchSource::Manual {
                     url,
@@ -929,7 +1012,7 @@ impl HubDialog {
                         }
                         None => {
                             ui.colored_label(
-                                WARN,
+                                ui.visuals().warn_fg_color,
                                 "The catalogue lists no sha256 for this file: it will be installed unverified.",
                             );
                         }
@@ -1045,7 +1128,7 @@ impl HubDialog {
                         readiness_mark(ui, rec.readiness)
                             .on_hover_text(readiness_label(rec.readiness));
                         ui.weak(format!("{}× {}", rec.card.scale, rec.card.architecture));
-                        if ui.small_button("Select").clicked() {
+                        if ui.button("Show in list").clicked() {
                             picked = Some(rec.card.id.clone());
                         }
                     });
@@ -1056,6 +1139,39 @@ impl HubDialog {
                 }
             });
         self.rec.open = open;
+    }
+}
+
+fn use_button(ui: &mut egui::Ui, card: &ModelCard, actions: &mut Vec<HubAction>) {
+    if ui.button("Use this model").clicked() {
+        actions.push(HubAction::Use(card.id.clone()));
+    }
+}
+
+fn install_button(ui: &mut egui::Ui, card: &ModelCard, busy: bool, actions: &mut Vec<HubAction>) {
+    if ui
+        .add_enabled(
+            action_enabled(ActionKind::Install, busy, false),
+            egui::Button::new("Install"),
+        )
+        .on_disabled_hover_text(BUSY_HOVER)
+        .clicked()
+    {
+        actions.push(HubAction::Install(card.id.clone()));
+    }
+}
+
+fn convert_button(ui: &mut egui::Ui, card: &ModelCard, busy: bool, actions: &mut Vec<HubAction>) {
+    if ui
+        .add_enabled(
+            action_enabled(ActionKind::Convert, busy, false),
+            egui::Button::new("Download and convert"),
+        )
+        .on_hover_text("Download the PyTorch file and convert it to ONNX with Python")
+        .on_disabled_hover_text(BUSY_HOVER)
+        .clicked()
+    {
+        actions.push(HubAction::Convert(card.id.clone()));
     }
 }
 
@@ -1541,6 +1657,144 @@ mod tests {
             dialog(false),
             HubFilters::default(),
         );
+    }
+
+    #[test]
+    fn delete_takes_two_clicks_within_the_time() {
+        let mut c = Confirm::default();
+        // The first click arms, the second acts and disarms.
+        assert!(!c.press("a", 10.0));
+        assert!(c.left("a", 11.0).is_some());
+        assert!(c.left("b", 11.0).is_none());
+        assert!(c.press("a", 11.0));
+        assert!(c.left("a", 11.0).is_none());
+        // Too late: the click only arms again.
+        assert!(!c.press("a", 20.0));
+        assert!(c.left("a", 20.0 + CONFIRM_SECONDS).is_none());
+        assert!(!c.press("a", 20.0 + CONFIRM_SECONDS));
+        // Another model takes the arming over.
+        assert!(!c.press("b", 25.0));
+        assert!(!c.press("a", 25.5));
+    }
+
+    #[test]
+    fn close_top_closes_the_recommendations_first() {
+        let mut d = HubDialog::default();
+        assert!(!d.close_top());
+        d.open = true;
+        d.set_catalog(sample());
+        d.rec.open = true;
+        assert!(d.close_top());
+        assert!(d.open && !d.rec.open);
+        assert!(d.close_top());
+        assert!(!d.open);
+        assert!(!d.close_top());
+        // Asked for before the catalogue came: nothing shows, so the browser closes.
+        let mut d = HubDialog {
+            open: true,
+            ..HubDialog::default()
+        };
+        d.rec.open = true;
+        assert!(d.close_top());
+        assert!(!d.open);
+    }
+
+    type Ui = (HubDialog, HubFilters, Vec<HubAction>);
+
+    /// The window over the sample catalogue with `4x-DRCT-L` found and selected.
+    fn window(installed: bool, busy: bool) -> egui_kittest::Harness<'static, Ui> {
+        let mut d = HubDialog {
+            open: true,
+            caps: Capabilities {
+                onnx: true,
+                native_archs: vec!["esrgan".into()],
+            },
+            search: "DRCT-L".into(),
+            selected: Some("4x-DRCT-L".into()),
+            ..HubDialog::default()
+        };
+        d.set_catalog(sample());
+        if installed {
+            d.installed.models.push(InstalledModel {
+                id: "4x-DRCT-L".into(),
+                name: "n".into(),
+                arch: "drct".into(),
+                scale: 4,
+                license: None,
+                format: "onnx".into(),
+                file: PathBuf::from("x.onnx"),
+                sha256: None,
+                verified: true,
+                source_url: String::new(),
+                installed_at: String::new(),
+            });
+        }
+        let filters = HubFilters {
+            commercial_only: false,
+            runnable_only: false,
+            ..HubFilters::default()
+        };
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size([1200.0, 800.0])
+            .build_ui_state(
+                move |ui, (d, f, out): &mut Ui| {
+                    let ctx = ui.ctx().clone();
+                    let actions = d.show(&ctx, f, busy);
+                    out.extend(
+                        actions
+                            .into_iter()
+                            .filter(|a| !matches!(a, HubAction::Thumbs(_))),
+                    );
+                },
+                (d, filters, Vec::new()),
+            );
+        for _ in 0..4 {
+            harness.step();
+        }
+        harness
+    }
+
+    #[test]
+    fn an_installed_model_can_be_used_and_is_deleted_in_two_clicks() {
+        use egui_kittest::kittest::Queryable as _;
+        let mut h = window(true, false);
+        h.check_accessibility();
+        // In the row and in the details.
+        assert_eq!(h.get_all_by_label("Use this model").count(), 2);
+        h.get_all_by_label("Use this model").next().unwrap().click();
+        h.step();
+        assert_eq!(h.state().2, [HubAction::Use("4x-DRCT-L".into())]);
+        h.state_mut().2.clear();
+        assert!(h.query_by_label("Remove").is_none());
+        h.get_by_label("Delete").click();
+        h.step();
+        h.step();
+        assert!(h.state().2.is_empty());
+        h.get_by_label("Confirm delete").click();
+        h.step();
+        assert_eq!(h.state().2, [HubAction::Remove("4x-DRCT-L".into())]);
+    }
+
+    #[test]
+    fn the_window_names_its_marks_chips_and_buttons_in_words() {
+        use egui_kittest::kittest::Queryable as _;
+        let h = window(false, false);
+        // The legend: a named mark and a label for every state.
+        for r in READINESS {
+            assert!(
+                h.query_all_by_label(readiness_label(r)).count() >= 2,
+                "{r:?}"
+            );
+        }
+        for tag in CONTENT_TAGS {
+            assert!(
+                h.query_all_by_label(content_label(tag)).count() >= 1,
+                "{tag}"
+            );
+            assert_ne!(content_label(tag), tag);
+        }
+        h.get_by_label("Help me choose…");
+        assert_eq!(h.get_all_by_label("Download and convert").count(), 2);
     }
 
     #[test]

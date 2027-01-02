@@ -2,16 +2,20 @@
 //! before/after view (the result fills the area, the original shows left of a draggable split),
 //! or the edit stage of [`canvas_view`], where the border of the picture is dragged to add canvas.
 
-use eframe::egui::{self, Rect, TextureHandle, TextureOptions, Vec2, vec2};
+use eframe::egui::{self, Key, Modifiers, Rect, TextureHandle, TextureOptions, Vec2, vec2};
 use scaleup_core::{Margins, Registry};
 
 use crate::state::{self, Settings};
 use crate::ui::canvas_view::{self, EditInput, EditView, ExtendKey, Stage, StageFacts};
-use crate::ui::theme;
+use crate::ui::{canvas_edit, theme};
 use crate::worker::Which;
 
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 64.0;
+/// What one press of + or - multiplies or divides the zoom by.
+const ZOOM_STEP: f32 = 1.25;
+/// How close to the split line, in points, a press takes hold of it while zoomed in.
+const SPLIT_GRAB: f32 = 12.0;
 
 /// Where an image of size `image` lands inside an `area`-sized view. Zoom 1 fits and centres it.
 pub fn fit_rect(image: Vec2, area: Vec2, zoom: f32, pan: Vec2) -> Rect {
@@ -57,6 +61,85 @@ pub fn one_to_one_zoom(image: Vec2, area: Vec2, pixels_per_point: f32) -> f32 {
     1.0 / (pixels_per_point * fit_scale(image, area))
 }
 
+/// Whether a primary drag pressed at `press_x` moves the split line at `split_x`: anywhere while the
+/// image fits the view, near the line while zoomed in. Any other primary drag moves the picture,
+/// and so does every one while there is no result to compare with.
+pub fn drag_moves_split(zoom: f32, press_x: f32, split_x: f32, has_result: bool) -> bool {
+    // A little over 1: a zoom scrolled back to the fit is rarely exact.
+    let fits = zoom <= 1.001;
+    has_result && (fits || (press_x - split_x).abs() <= SPLIT_GRAB)
+}
+
+/// What a key does to the view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ViewKey {
+    Fit,
+    OneToOne,
+    /// Multiplies the zoom.
+    Zoom(f32),
+}
+
+/// The view action of a key press. Shift is allowed, because some keyboards need it for + or the
+/// digits; with Ctrl, Cmd or Alt the key belongs to something else (Ctrl and + scales the window).
+pub fn view_key(modifiers: Modifiers, key: Key) -> Option<ViewKey> {
+    if modifiers.any() && !modifiers.shift_only() {
+        return None;
+    }
+    match key {
+        Key::Num0 => Some(ViewKey::Fit),
+        Key::Num1 => Some(ViewKey::OneToOne),
+        Key::Plus | Key::Equals => Some(ViewKey::Zoom(ZOOM_STEP)),
+        Key::Minus => Some(ViewKey::Zoom(1.0 / ZOOM_STEP)),
+        _ => None,
+    }
+}
+
+/// Whether the view's keys work now: the pointer is over the view or it has the focus, and no popup
+/// or text field is using the keyboard.
+fn keys_apply(ui: &egui::Ui, rect: Rect, focused: bool) -> bool {
+    (focused || ui.rect_contains_pointer(rect))
+        && !egui::Popup::is_any_open(ui.ctx())
+        && !ui.ctx().text_edit_focused()
+}
+
+/// Applies the view keys pressed this frame to a `native`-sized image fitted in an `area`-sized view.
+fn apply_view_keys(ui: &egui::Ui, native: Vec2, area: Vec2, zoom: &mut f32, pan: &mut Vec2) {
+    let pressed: Vec<ViewKey> = ui.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => view_key(*modifiers, *key),
+                _ => None,
+            })
+            .collect()
+    });
+    for key in pressed {
+        match key {
+            ViewKey::Fit => (*zoom, *pan) = (1.0, Vec2::ZERO),
+            ViewKey::OneToOne => {
+                *zoom = one_to_one_zoom(native, area, ui.ctx().pixels_per_point());
+                *pan = Vec2::ZERO;
+            }
+            ViewKey::Zoom(factor) => {
+                let target = (*zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+                (*zoom, *pan) = zoom_about(*zoom, *pan, area, area / 2.0, target / *zoom);
+            }
+        }
+    }
+}
+
+/// What a primary drag in the before/after view does, decided when it starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewDrag {
+    Split,
+    Pan,
+}
+
 struct Side {
     texture: TextureHandle,
     /// Size of the file on disk; the texture may be a downscaled copy.
@@ -72,6 +155,8 @@ pub struct CompareView {
     split: f32,
     zoom: f32,
     pan: Vec2,
+    /// The primary drag in progress in the before/after view.
+    drag: Option<ViewDrag>,
     /// The edit stage's drag and layout.
     edit: EditView,
     /// The extend settings the shown result was made with, when known; after a change, the
@@ -91,6 +176,7 @@ impl Default for CompareView {
             split: 0.5,
             zoom: 1.0,
             pan: Vec2::ZERO,
+            drag: None,
             edit: EditView::default(),
             result_key: None,
             editing: false,
@@ -111,6 +197,9 @@ pub struct StageInput<'a> {
     pub step: Option<String>,
     /// The settings that history step was made with: "Adjust canvas" puts its extension back.
     pub step_settings: Option<&'a Settings>,
+    /// How far the run is (`0..=1`) and the name of its phase, shown over the picture while
+    /// `running`.
+    pub progress: Option<(f32, &'a str)>,
 }
 
 /// Zooms about the pointer with the scroll wheel, between the view's limits.
@@ -215,18 +304,119 @@ impl CompareView {
         self.edit.last_layout()
     }
 
-    fn handle_input(&mut self, ui: &egui::Ui, resp: &egui::Response, rect: Rect) {
+    /// Whether there is a split between a "before" and an "after" to move.
+    fn has_split(&self) -> bool {
+        self.before.is_some() && self.after.is_some()
+    }
+
+    fn split_x(&self, rect: Rect) -> f32 {
+        rect.left() + rect.width() * self.split
+    }
+
+    /// The pointer on the before/after view of a `native`-sized image.
+    fn handle_input(&mut self, ui: &egui::Ui, resp: &egui::Response, rect: Rect, native: Vec2) {
+        use egui::PointerButton::{Middle, Primary, Secondary};
         wheel_zoom(ui, resp, rect, &mut self.zoom, &mut self.pan);
-        if resp.dragged_by(egui::PointerButton::Middle)
-            || resp.dragged_by(egui::PointerButton::Secondary)
-        {
+        if resp.dragged_by(Middle) || resp.dragged_by(Secondary) {
             self.pan += resp.drag_delta();
         }
-        if resp.dragged_by(egui::PointerButton::Primary)
-            && let Some(pos) = resp.interact_pointer_pos()
+        if resp.drag_started_by(Primary)
+            && let Some(origin) = ui.input(|i| i.pointer.press_origin())
         {
-            self.split = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            let split_x = self.split_x(rect);
+            let on_split = drag_moves_split(self.zoom, origin.x, split_x, self.has_split());
+            self.drag = Some(if on_split {
+                ViewDrag::Split
+            } else {
+                ViewDrag::Pan
+            });
         }
+        if resp.dragged_by(Primary) {
+            match self.drag {
+                Some(ViewDrag::Split) => {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        self.split = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                    }
+                }
+                Some(ViewDrag::Pan) => self.pan += resp.drag_delta(),
+                // A drag that began on the edit stage, before a run took its place.
+                None => {}
+            }
+        } else {
+            self.drag = None;
+        }
+        if resp.double_clicked_by(Primary) {
+            let fitted = self.zoom == 1.0 && self.pan == Vec2::ZERO;
+            self.zoom = if fitted {
+                one_to_one_zoom(native, rect.size(), ui.ctx().pixels_per_point())
+            } else {
+                1.0
+            };
+            self.pan = Vec2::ZERO;
+        }
+    }
+
+    /// The pointer's shape over the view, the picture being at `image_rect`: what a drag would do.
+    fn set_cursor(&self, ui: &egui::Ui, resp: &egui::Response, rect: Rect, image_rect: Rect) {
+        let split_x = self.split_x(rect);
+        let icon = match (self.drag, resp.hover_pos()) {
+            (Some(ViewDrag::Split), _) => egui::CursorIcon::ResizeHorizontal,
+            (Some(ViewDrag::Pan), _) => egui::CursorIcon::Grabbing,
+            (None, Some(p)) if self.has_split() && (p.x - split_x).abs() <= SPLIT_GRAB => {
+                egui::CursorIcon::ResizeHorizontal
+            }
+            (None, Some(p))
+                if image_rect.contains(p)
+                    && !drag_moves_split(self.zoom, p.x, split_x, self.has_split()) =>
+            {
+                egui::CursorIcon::Grab
+            }
+            _ => return,
+        };
+        ui.ctx().set_cursor_icon(icon);
+    }
+
+    /// The split as a widget with a name and a value: Left and Right move it while it has the
+    /// focus (Shift for small steps), and a screen reader can step it.
+    fn split_keyboard(&mut self, ui: &egui::Ui, resp: &egui::Response) {
+        use egui::accesskit::Action;
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Splitter, true, "Before and after split")
+        });
+        let mut step = ui.input(|i| {
+            i.num_accesskit_action_requests(resp.id, Action::Increment) as f32
+                - i.num_accesskit_action_requests(resp.id, Action::Decrement) as f32
+        }) * 0.05;
+        if resp.has_focus() {
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    resp.id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        ..Default::default()
+                    },
+                )
+            });
+            step += ui.input(|i| {
+                // With Alt the arrows walk the history.
+                if i.modifiers.any() && !i.modifiers.shift_only() {
+                    return 0.0;
+                }
+                let by = if i.modifiers.shift { 0.01 } else { 0.05 };
+                (i.num_presses(Key::ArrowRight) as f32 - i.num_presses(Key::ArrowLeft) as f32) * by
+            });
+        }
+        self.split = (self.split + step).clamp(0.0, 1.0);
+        let split = self.split;
+        ui.ctx().accesskit_node_builder(resp.id, |node| {
+            node.set_value(format!("{:.0}% before", split * 100.0));
+            if split < 1.0 {
+                node.add_action(Action::Increment);
+            }
+            if split > 0.0 {
+                node.add_action(Action::Decrement);
+            }
+        });
     }
 
     /// The stage the image area shows with these settings.
@@ -254,7 +444,14 @@ impl CompareView {
         if self.stage(&input) == Stage::Edit
             && let Some(before) = &self.before
         {
+            self.drag = None;
             let source = [before.size.x as u32, before.size.y as u32];
+            if !self.edit.dragging() && keys_apply(ui, rect, canvas_view::handle_focused(ui.ctx()))
+            {
+                let native = EditView::canvas_pixels(input.settings, source);
+                let area = EditView::fit_area(rect).size();
+                apply_view_keys(ui, native, area, &mut self.zoom, &mut self.pan);
+            }
             let changed = self.edit.show(
                 ui,
                 rect,
@@ -271,7 +468,13 @@ impl CompareView {
             let fit = EditView::fit_area(rect);
             let has_result = self.after.is_some();
             let mut back = false;
-            toolbar(ui, rect, fit, native, &mut self.zoom, &mut self.pan, |ui| {
+            let bar = Toolbar {
+                rect,
+                fit,
+                native,
+                zoom_hint: "Zoom: scroll or press + and -. Right-drag to move.",
+            };
+            toolbar(ui, bar, &mut self.zoom, &mut self.pan, |ui| {
                 match canvas_view::size_text(input.settings, source) {
                     Ok(text) => theme::overlay_chip(ui, &text, theme::OVERLAY).on_hover_text(
                         "Image size to canvas size. Drag the border to add canvas: \
@@ -285,6 +488,11 @@ impl CompareView {
                         .add(theme::overlay_button("Show result"))
                         .on_hover_text("Shows the last result again")
                         .clicked();
+                let no_canvas = canvas_edit::current_margins(input.settings, source)
+                    .is_some_and(|m| m == Margins::default());
+                if no_canvas && canvas_view::drag_keys_hint_fits(ui, bar_rect(rect).width()) {
+                    theme::overlay_chip(ui, canvas_view::DRAG_KEYS_HINT, theme::OVERLAY);
+                }
             });
             if back {
                 // The result on screen (a run's, or the history step's) shows again as it is; a
@@ -300,66 +508,94 @@ impl CompareView {
         let adjust = image && input.settings.extend_enabled && self.after.is_some();
         let offer = image && !input.settings.extend_enabled;
         let has_result = self.after.is_some();
-        let Some(native) = self.show_result(ui, rect) else {
+        let progress = input.progress.filter(|_| input.running);
+        let Some(native) = self.show_result(ui, rect, progress) else {
             return false;
         };
-        toolbar(
-            ui,
+        let bar = Toolbar {
             rect,
-            rect,
+            fit: rect,
             native,
-            &mut self.zoom,
-            &mut self.pan,
-            |ui| {
-                if adjust
-                    && ui
-                        .add(theme::overlay_button("Adjust canvas"))
-                        .on_hover_text("Change the added canvas and run again")
-                        .clicked()
-                {
-                    // A history step goes on from its own fill and margins, which may not be the
-                    // sidebar's (after Try several, or Back to an older step).
-                    if let Some(step) = input.step_settings {
-                        *input.settings = state::with_extend_of(input.settings, step);
-                    }
-                    self.editing = true;
-                    changed = true;
+            zoom_hint: "Zoom: scroll or press + and -. Drag to move when zoomed in.",
+        };
+        toolbar(ui, bar, &mut self.zoom, &mut self.pan, |ui| {
+            if adjust
+                && ui
+                    .add(theme::overlay_button("Adjust canvas"))
+                    .on_hover_text("Change the added canvas and run again")
+                    .clicked()
+            {
+                // A history step goes on from its own fill and margins, which may not be the
+                // sidebar's (after Try several, or Back to an older step).
+                if let Some(step) = input.step_settings {
+                    *input.settings = state::with_extend_of(input.settings, step);
                 }
-                if offer
-                    && ui
-                        .add(theme::overlay_button("Extend canvas…"))
-                        .on_hover_text("Add canvas around the image by dragging its border")
-                        .clicked()
-                {
-                    input.settings.extend_enabled = true;
-                    self.editing = true;
-                    changed = true;
-                }
-                // Which history step this result is, cut short with … when the row is short.
-                if let Some(text) = input.step.as_deref().filter(|_| has_result) {
-                    theme::overlay_chip_elided(ui, text, theme::OVERLAY).on_hover_text(text);
-                }
-            },
-        );
+                self.editing = true;
+                changed = true;
+            }
+            if offer
+                && ui
+                    .add(theme::overlay_button("Extend canvas…"))
+                    .on_hover_text("Add canvas around the image by dragging its border")
+                    .clicked()
+            {
+                input.settings.extend_enabled = true;
+                self.editing = true;
+                changed = true;
+            }
+            // Which history step this result is, cut short with … when the row is short.
+            if let Some(text) = input.step.as_deref().filter(|_| has_result) {
+                theme::overlay_chip_elided(ui, text, theme::OVERLAY).on_hover_text(text);
+            }
+        });
         changed
     }
 
     /// The before/after view; returns the size of the image it fits, `None` with nothing to show.
-    fn show_result(&mut self, ui: &mut egui::Ui, rect: Rect) -> Option<Vec2> {
+    /// `progress` of a run dims the picture and shows over it.
+    fn show_result(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        progress: Option<(f32, &str)>,
+    ) -> Option<Vec2> {
         let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         let native = self
             .after
             .as_ref()
             .or(self.before.as_ref())
             .map(|s| s.size)?;
-        self.handle_input(ui, &resp, rect);
+        self.handle_input(ui, &resp, rect, native);
+        let has_split = self.has_split();
+        if has_split {
+            self.split_keyboard(ui, &resp);
+        } else {
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Image, true, "Image preview")
+            });
+        }
+        let keys = keys_apply(ui, rect, resp.has_focus());
+        if keys {
+            apply_view_keys(ui, native, rect.size(), &mut self.zoom, &mut self.pan);
+        }
+        // Holding B shows the whole "before"; the split stays where it was.
+        let peek = keys
+            && has_split
+            && ui.input(|i| {
+                i.key_down(Key::B) && (i.modifiers.is_none() || i.modifiers.shift_only())
+            });
 
         let painter = ui.painter_at(rect);
         let image_rect =
             fit_rect(native, rect.size(), self.zoom, self.pan).translate(rect.min.to_vec2());
         let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         let white = egui::Color32::WHITE;
-        let split_x = rect.left() + rect.width() * self.split;
+        let split_x = if peek {
+            rect.right()
+        } else {
+            self.split_x(rect)
+        };
+        self.set_cursor(ui, &resp, rect, image_rect);
 
         if let Some(after) = &self.after {
             painter.image(after.texture.id(), image_rect, uv, white);
@@ -399,74 +635,144 @@ impl CompareView {
                 egui::Color32::WHITE,
             );
         };
-        if self.after.is_some() && self.before.is_some() {
-            // A dark edge under the white line and knob: they stay visible on a bright picture.
-            let edge = theme::ON_IMAGE_EDGE;
-            let line = [
-                egui::pos2(split_x, rect.top()),
-                egui::pos2(split_x, rect.bottom()),
-            ];
-            let knob = egui::pos2(split_x, rect.center().y);
-            painter.line_segment(line, egui::Stroke::new(4.0_f32, edge));
-            painter.circle_filled(knob, 10.0, edge);
-            painter.line_segment(line, egui::Stroke::new(2.0_f32, egui::Color32::WHITE));
-            painter.circle_filled(knob, 8.0, egui::Color32::WHITE);
-            if resp
-                .hover_pos()
-                .is_some_and(|p| (p.x - split_x).abs() < 8.0)
-            {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        let sized = |name: &str, side: &Side| format!("{name} · {}×{}", side.size.x, side.size.y);
+        let left = rect.left_top() + vec2(12.0, 12.0);
+        match (&self.before, &self.after) {
+            (Some(before), Some(_)) if peek => {
+                label(left, egui::Align2::LEFT_TOP, &sized("Before", before));
             }
-            label(
-                rect.left_top() + vec2(12.0, 12.0),
-                egui::Align2::LEFT_TOP,
-                "Before",
+            (Some(before), Some(after)) => {
+                paint_split(&painter, rect, split_x, resp.has_focus());
+                label(left, egui::Align2::LEFT_TOP, &sized("Before", before));
+                label(
+                    rect.right_top() + vec2(-12.0, 12.0),
+                    egui::Align2::RIGHT_TOP,
+                    &sized("After", after),
+                );
+            }
+            (Some(before), None) => {
+                label(left, egui::Align2::LEFT_TOP, &sized("Original", before));
+            }
+            _ => {}
+        }
+        if !has_split && resp.has_focus() {
+            // No knob to show the focus on: a ring around the view.
+            painter.rect_stroke(
+                rect,
+                0.0,
+                ui.visuals().widgets.active.bg_stroke,
+                egui::StrokeKind::Inside,
             );
-            label(
-                rect.right_top() + vec2(-12.0, 12.0),
-                egui::Align2::RIGHT_TOP,
-                "After",
+        }
+        if let Some((fraction, phase)) = progress {
+            painter.rect_filled(
+                image_rect.intersect(rect),
+                0.0,
+                egui::Color32::from_black_alpha(90),
             );
-        } else if self.before.is_some() {
-            label(
-                rect.left_top() + vec2(12.0, 12.0),
-                egui::Align2::LEFT_TOP,
-                "Original",
-            );
+            paint_progress(&painter, rect, fraction, phase);
         }
         Some(native)
     }
 }
 
-/// The row of chips at the bottom of the view `rect`: Fit, 1:1 and the zoom of a `native`-sized image
-/// fitted in `fit`, then what `extra` adds (the stage's own chips).
+/// The split line and its knob at `split_x`; the knob takes the accent while it has the focus.
+fn paint_split(painter: &egui::Painter, rect: Rect, split_x: f32, focused: bool) {
+    // A dark edge under the white line and knob: they stay visible on a bright picture.
+    let edge = theme::ON_IMAGE_EDGE;
+    let white = egui::Color32::WHITE;
+    let line = [
+        egui::pos2(split_x, rect.top()),
+        egui::pos2(split_x, rect.bottom()),
+    ];
+    let knob = egui::pos2(split_x, rect.center().y);
+    painter.line_segment(line, egui::Stroke::new(4.0_f32, edge));
+    painter.circle_filled(knob, 10.0, edge);
+    painter.line_segment(line, egui::Stroke::new(2.0_f32, white));
+    painter.circle_filled(knob, 8.0, white);
+    if focused {
+        painter.circle_filled(knob, 6.0, theme::ACCENT);
+    }
+}
+
+/// The chip in the middle of `rect` with the phase of a run and a bar filled to `fraction`.
+fn paint_progress(painter: &egui::Painter, rect: Rect, fraction: f32, phase: &str) {
+    let width = (rect.width() - 48.0).clamp(0.0, 240.0);
+    let galley = painter.layout(
+        phase.to_owned(),
+        egui::FontId::proportional(14.0),
+        egui::Color32::WHITE,
+        width,
+    );
+    let (gap, bar_height) = (8.0, 6.0);
+    let content = vec2(width, galley.size().y + gap + bar_height);
+    let inner = Rect::from_center_size(rect.center(), content);
+    painter.rect_filled(inner.expand(12.0), 6.0, theme::OVERLAY);
+    let text_at = egui::pos2(
+        inner.center().x - galley.size().x / 2.0 - galley.rect.left(),
+        inner.top(),
+    );
+    painter.galley(text_at, galley, egui::Color32::WHITE);
+    let track = Rect::from_min_max(
+        egui::pos2(inner.left(), inner.bottom() - bar_height),
+        inner.max,
+    );
+    painter.rect_filled(track, 3.0, egui::Color32::from_gray(225));
+    let mut done = track;
+    done.set_width(track.width() * fraction.clamp(0.0, 1.0));
+    painter.rect_filled(done, 3.0, theme::ACCENT);
+}
+
+/// Where the row of chips goes in the view `rect`.
+fn bar_rect(rect: Rect) -> Rect {
+    Rect::from_min_size(
+        rect.left_bottom() + vec2(12.0, -40.0),
+        vec2((rect.width() - 24.0).max(0.0), 28.0),
+    )
+}
+
+/// What the row of chips is about.
+struct Toolbar {
+    /// The view it is at the bottom of.
+    rect: Rect,
+    /// Where the image fits at zoom 1.
+    fit: Rect,
+    /// The size of that image.
+    native: Vec2,
+    /// How to zoom and move, the zoom chip's hover text.
+    zoom_hint: &'static str,
+}
+
+/// The row of chips at the bottom of the view: Fit, 1:1 and the zoom, then what `extra` adds (the
+/// stage's own chips).
 fn toolbar(
     ui: &mut egui::Ui,
-    rect: Rect,
-    fit: Rect,
-    native: Vec2,
+    bar: Toolbar,
     zoom: &mut f32,
     pan: &mut Vec2,
     extra: impl FnOnce(&mut egui::Ui),
 ) {
-    let bar = Rect::from_min_size(
-        rect.left_bottom() + vec2(12.0, -40.0),
-        vec2((rect.width() - 24.0).max(0.0), 28.0),
-    );
+    let Toolbar {
+        rect,
+        fit,
+        native,
+        zoom_hint,
+    } = bar;
+    let bar = bar_rect(rect);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar));
     let ppp = ui.ctx().pixels_per_point();
     child.horizontal(|ui| {
         if ui
-            .button("Fit")
-            .on_hover_text("Show the whole image")
+            .add(theme::overlay_button("Fit"))
+            .on_hover_text("Show the whole image (0)")
             .clicked()
         {
             *zoom = 1.0;
             *pan = Vec2::ZERO;
         }
         if ui
-            .button("1:1")
-            .on_hover_text("One image pixel per screen pixel")
+            .add(theme::overlay_button("1:1"))
+            .on_hover_text("One image pixel per screen pixel (1)")
             .clicked()
         {
             *zoom = one_to_one_zoom(native, fit.size(), ppp);
@@ -474,8 +780,7 @@ fn toolbar(
         }
         // Image pixels per screen pixel, as a percentage.
         let percent = 100.0 * *zoom / one_to_one_zoom(native, fit.size(), ppp);
-        theme::overlay_chip(ui, &format!("{percent:.0}%"), theme::OVERLAY)
-            .on_hover_text("Zoom: scroll to change, right-drag to move");
+        theme::overlay_chip(ui, &format!("{percent:.0}%"), theme::OVERLAY).on_hover_text(zoom_hint);
         extra(ui);
     });
 }
@@ -587,6 +892,342 @@ mod tests {
         assert_eq!(
             one_to_one_zoom(vec2(1600.0, 100.0), vec2(800.0, 800.0), 1.0),
             2.0
+        );
+    }
+
+    #[test]
+    fn a_drag_moves_the_split_at_fit_and_near_the_line_when_zoomed() {
+        // At the fit (or smaller): anywhere.
+        assert!(drag_moves_split(1.0, 10.0, 400.0, true));
+        assert!(drag_moves_split(0.5, 790.0, 400.0, true));
+        // Zoomed in: within 12 points of the line.
+        assert!(drag_moves_split(2.0, 388.0, 400.0, true));
+        assert!(drag_moves_split(2.0, 412.0, 400.0, true));
+        assert!(!drag_moves_split(2.0, 387.0, 400.0, true));
+        assert!(!drag_moves_split(2.0, 413.0, 400.0, true));
+        // Nothing to compare with: never.
+        assert!(!drag_moves_split(1.0, 400.0, 400.0, false));
+        assert!(!drag_moves_split(2.0, 400.0, 400.0, false));
+    }
+
+    #[test]
+    fn view_keys_leave_the_window_shortcuts_alone() {
+        let none = Modifiers::NONE;
+        assert_eq!(view_key(none, Key::Num0), Some(ViewKey::Fit));
+        assert_eq!(view_key(none, Key::Num1), Some(ViewKey::OneToOne));
+        assert_eq!(view_key(none, Key::Equals), Some(ViewKey::Zoom(1.25)));
+        assert_eq!(view_key(none, Key::Minus), Some(ViewKey::Zoom(0.8)));
+        // + is Shift and = on many keyboards.
+        assert_eq!(
+            view_key(Modifiers::SHIFT, Key::Plus),
+            Some(ViewKey::Zoom(1.25))
+        );
+        assert_eq!(view_key(none, Key::A), None);
+        for m in [Modifiers::COMMAND, Modifiers::CTRL, Modifiers::ALT] {
+            for key in [Key::Num0, Key::Num1, Key::Plus, Key::Equals, Key::Minus] {
+                assert_eq!(view_key(m, key), None, "{m:?} {key:?}");
+            }
+        }
+    }
+
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    /// The image area alone, under a text field.
+    struct Bench {
+        view: CompareView,
+        settings: Settings,
+        registry: Registry,
+        running: bool,
+        progress: Option<(f32, &'static str)>,
+        text: String,
+        rect: Rect,
+    }
+
+    impl Bench {
+        fn ui(&mut self, ui: &mut egui::Ui) {
+            ui.add(egui::TextEdit::singleline(&mut self.text).hint_text("Text"));
+            self.rect = ui.available_rect_before_wrap();
+            self.view.show(
+                ui,
+                StageInput {
+                    settings: &mut self.settings,
+                    registry: &self.registry,
+                    single: true,
+                    running: self.running,
+                    step: None,
+                    step_settings: None,
+                    progress: self.progress,
+                },
+            );
+        }
+
+        fn one_to_one(&self, native: Vec2) -> f32 {
+            one_to_one_zoom(native, self.rect.size(), 1.0)
+        }
+    }
+
+    /// A 400×300 image, with a 1600×1200 result when `after`; the pointer is in the middle.
+    fn bench(after: bool, settings: Settings) -> Harness<'static, Bench> {
+        let state = Bench {
+            view: CompareView::default(),
+            settings,
+            registry: Registry::with_dir(std::env::temp_dir()),
+            running: false,
+            progress: None,
+            text: String::new(),
+            rect: Rect::ZERO,
+        };
+        let mut harness = Harness::builder()
+            .with_size([900.0, 600.0])
+            // Short frames: two clicks in a row are a double click.
+            .with_step_dt(0.05)
+            .build_ui_state(|ui, b: &mut Bench| b.ui(ui), state);
+        let ctx = harness.ctx.clone();
+        let image = || egui::ColorImage::filled([4, 3], egui::Color32::GRAY);
+        let none = Margins::default();
+        let view = &mut harness.state_mut().view;
+        view.set(&ctx, Which::Before, image(), [400, 300], none);
+        if after {
+            view.set(&ctx, Which::After, image(), [1600, 1200], none);
+        }
+        harness.step();
+        harness.hover_at(harness.state().rect.center());
+        harness.step();
+        harness
+    }
+
+    fn drag(harness: &mut Harness<'_, Bench>, from: egui::Pos2, by: Vec2) {
+        harness.hover_at(from);
+        harness.step();
+        harness.drag_at(from);
+        harness.step();
+        for part in [0.5, 1.0] {
+            harness.hover_at(from + by * part);
+            harness.step();
+        }
+        harness.drop_at(from + by);
+        harness.step();
+    }
+
+    /// Every text painted in the last frame.
+    fn painted(harness: &Harness<'_, Bench>) -> Vec<String> {
+        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for s in &harness.output().shapes {
+            texts(&s.shape, &mut out);
+        }
+        out
+    }
+
+    const SPLIT: &str = "Before and after split";
+
+    #[test]
+    fn the_focused_split_moves_with_the_arrow_keys() {
+        let mut harness = bench(true, Settings::default());
+        harness.get_by_label(SPLIT).focus();
+        harness.step();
+        harness.step();
+        let split = |h: &Harness<'_, Bench>| h.state().view.split;
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        harness.key_press(Key::ArrowRight);
+        harness.step();
+        assert!(close(split(&harness), 0.55), "{}", split(&harness));
+        harness.step();
+        let value = harness.get_by_label(SPLIT).value();
+        assert_eq!(value.as_deref(), Some("55% before"));
+        harness.key_press_modifiers(Modifiers::SHIFT, Key::ArrowLeft);
+        harness.step();
+        assert!(close(split(&harness), 0.54), "{}", split(&harness));
+        // Alt and an arrow belong to the history.
+        harness.key_press_modifiers(Modifiers::ALT, Key::ArrowLeft);
+        harness.step();
+        assert!(close(split(&harness), 0.54), "{}", split(&harness));
+        assert!(harness.get_by_label(SPLIT).is_focused());
+        // A screen reader steps it too.
+        harness.get_by_label(SPLIT).decrement_accesskit();
+        harness.step();
+        assert!(close(split(&harness), 0.49), "{}", split(&harness));
+    }
+
+    #[test]
+    fn the_view_keys_work_under_the_pointer_but_not_while_typing() {
+        let mut harness = bench(true, Settings::default());
+        let full = harness.state().one_to_one(vec2(1600.0, 1200.0));
+        let press = |h: &mut Harness<'_, Bench>, key| {
+            h.key_press(key);
+            h.step();
+            h.state().view.zoom
+        };
+        assert_eq!(press(&mut harness, Key::Num1), full);
+        assert_eq!(press(&mut harness, Key::Num0), 1.0);
+        assert_eq!(press(&mut harness, Key::Plus), 1.25);
+        assert_eq!(press(&mut harness, Key::Minus), 1.0);
+        for _ in 0..40 {
+            press(&mut harness, Key::Equals);
+        }
+        assert_eq!(harness.state().view.zoom, MAX_ZOOM);
+        press(&mut harness, Key::Num0);
+        // Away from the view and without the focus: nothing.
+        harness.hover_at(pos2(20.0, 12.0));
+        harness.step();
+        assert_eq!(press(&mut harness, Key::Num1), 1.0);
+        // With the focus: again.
+        harness.get_by_label(SPLIT).focus();
+        harness.step();
+        assert_eq!(press(&mut harness, Key::Num1), full);
+        press(&mut harness, Key::Num0);
+        // A text field keeps its keys, with the pointer over the view.
+        harness
+            .get_by_role(egui::accesskit::Role::TextInput)
+            .focus();
+        harness.hover_at(harness.state().rect.center());
+        harness.step();
+        harness.step();
+        assert!(harness.ctx.text_edit_focused());
+        assert_eq!(press(&mut harness, Key::Num1), 1.0);
+    }
+
+    #[test]
+    fn the_view_keys_work_on_the_edit_stage() {
+        let settings = Settings {
+            extend_enabled: true,
+            extend_left: 0.0,
+            ..Settings::default()
+        };
+        let mut harness = bench(false, settings);
+        assert!(harness.state().view.edit_layout().is_some());
+        harness.key_press(Key::Num1);
+        harness.step();
+        let area = EditView::fit_area(harness.state().rect).size();
+        let full = one_to_one_zoom(vec2(400.0, 300.0), area, 1.0);
+        assert_eq!(harness.state().view.zoom, full);
+    }
+
+    #[test]
+    fn a_drag_moves_the_split_or_the_picture() {
+        let mut harness = bench(true, Settings::default());
+        let rect = harness.state().rect;
+        // Fitted: anywhere moves the split under the pointer.
+        drag(
+            &mut harness,
+            rect.center() + vec2(200.0, 50.0),
+            vec2(20.0, 0.0),
+        );
+        let split = harness.state().view.split;
+        let want = (rect.width() / 2.0 + 220.0) / rect.width();
+        assert!((split - want).abs() < 1e-3, "{split} {want}");
+        assert_eq!(harness.state().view.pan, Vec2::ZERO);
+        // Zoomed in: away from the line the picture moves, and the split stays.
+        harness.state_mut().view.zoom = 2.0;
+        drag(
+            &mut harness,
+            rect.center() - vec2(100.0, 50.0),
+            vec2(60.0, 40.0),
+        );
+        assert_eq!(harness.state().view.split, split);
+        let pan = harness.state().view.pan;
+        assert!(pan.x > 0.0 && pan.y > 0.0, "{pan:?}");
+        // On the line: the split moves, the picture stays. A drag keeps what it began as, far
+        // from the line too.
+        let line = pos2(rect.left() + rect.width() * split, rect.center().y);
+        drag(&mut harness, line + vec2(5.0, 0.0), vec2(-200.0, 0.0));
+        assert!(harness.state().view.split < split);
+        assert_eq!(harness.state().view.pan, pan);
+    }
+
+    #[test]
+    fn without_a_result_a_drag_moves_the_picture() {
+        let mut harness = bench(false, Settings::default());
+        let centre = harness.state().rect.center();
+        drag(&mut harness, centre, vec2(60.0, 0.0));
+        assert!(harness.state().view.pan.x > 0.0);
+        assert_eq!(harness.state().view.split, 0.5);
+    }
+
+    #[test]
+    fn a_double_click_toggles_fit_and_one_to_one() {
+        let mut harness = bench(true, Settings::default());
+        let full = harness.state().one_to_one(vec2(1600.0, 1200.0));
+        let at = harness.state().rect.center() + vec2(80.0, 60.0);
+        for want in [full, 1.0] {
+            for _ in 0..2 {
+                harness.drag_at(at);
+                harness.drop_at(at);
+            }
+            harness.step();
+            assert_eq!(harness.state().view.zoom, want);
+            // Long enough apart not to count as a triple click.
+            harness.run_steps(10);
+        }
+    }
+
+    #[test]
+    fn the_labels_name_the_sizes_and_b_shows_the_before() {
+        let has = |h: &Harness<'_, Bench>, text: &str| painted(h).iter().any(|t| t == text);
+        let harness = bench(false, Settings::default());
+        assert!(has(&harness, "Original · 400×300"));
+        let mut harness = bench(true, Settings::default());
+        assert!(has(&harness, "Before · 400×300"));
+        assert!(has(&harness, "After · 1600×1200"));
+        harness.key_down(Key::B);
+        harness.step();
+        assert!(has(&harness, "Before · 400×300"));
+        assert!(!has(&harness, "After · 1600×1200"));
+        assert_eq!(harness.state().view.split, 0.5);
+        harness.key_up(Key::B);
+        harness.step();
+        assert!(has(&harness, "After · 1600×1200"));
+    }
+
+    #[test]
+    fn progress_shows_over_the_picture_while_running() {
+        let has = |h: &Harness<'_, Bench>| painted(h).iter().any(|t| t == "Upscaling");
+        let mut harness = bench(false, Settings::default());
+        harness.state_mut().progress = Some((0.4, "Upscaling"));
+        harness.step();
+        assert!(!has(&harness));
+        harness.state_mut().running = true;
+        harness.step();
+        assert!(has(&harness));
+        harness.state_mut().progress = None;
+        harness.step();
+        assert!(!has(&harness));
+    }
+
+    #[test]
+    fn the_drag_keys_are_named_until_canvas_is_added() {
+        let settings = Settings {
+            extend_enabled: true,
+            extend_left: 0.0,
+            ..Settings::default()
+        };
+        let mut harness = bench(false, settings);
+        harness.get_by_label("Drag a handle to add canvas");
+        harness.get_by_label(canvas_view::DRAG_KEYS_HINT);
+        // Not in a narrow view.
+        harness.set_size(vec2(500.0, 600.0));
+        harness.step();
+        harness.step();
+        harness.get_by_label("Drag a handle to add canvas");
+        assert!(
+            harness
+                .query_by_label(canvas_view::DRAG_KEYS_HINT)
+                .is_none()
+        );
+        harness.set_size(vec2(900.0, 600.0));
+        harness.state_mut().settings.extend_left = 20.0;
+        harness.step();
+        harness.step();
+        assert!(
+            harness
+                .query_by_label(canvas_view::DRAG_KEYS_HINT)
+                .is_none()
         );
     }
 }

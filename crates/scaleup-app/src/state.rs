@@ -9,6 +9,7 @@ use scaleup_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::paste;
 use crate::ui::toast::Toast;
 use crate::worker::{Which, WorkerEvent};
 
@@ -244,10 +245,6 @@ impl Settings {
             Ok(Some(ext)) => ext,
             Err(e) => return Some(Err(e)),
         };
-        let reason = |e: ScaleUpError| match e {
-            ScaleUpError::InvalidOption(m) => m,
-            other => other.to_string(),
-        };
         let Some([w, h]) = source else {
             let rule = margin_rule(&ext.margins);
             return Some(Ok(match (self.use_width, self.factor()) {
@@ -269,15 +266,58 @@ impl Settings {
                     };
                     Ok(format!("{canvas} to {ow}×{oh}"))
                 })
-                .map_err(reason),
+                .map_err(option_reason),
         )
     }
 
-    /// The configured output folder, else the folder `input` is in.
+    /// The size line of the Output section: what the run makes of the picture, with or without
+    /// Extend. With Extend on it is [`Settings::extend_summary`]; otherwise `1200×800 to
+    /// 4800×3200`, or for a folder (`source` is `None`) `Each image 4×` or `Each image 1920 px
+    /// wide`. `None` when a run neither upscales nor extends.
+    pub fn output_summary(&self, source: Option<[u32; 2]>) -> Option<Result<String, String>> {
+        if self.extend_enabled {
+            return self.extend_summary(source);
+        }
+        if !self.upscales() {
+            return None;
+        }
+        let Some([w, h]) = source else {
+            return Some(Ok(match self.factor() {
+                Some(f) => format!("Each image {f}×"),
+                None => format!("Each image {} px wide", self.width),
+            }));
+        };
+        let size = match self.factor() {
+            Some(f) => Ok((w * f, h * f)),
+            None => target_size(w, h, 1, None, Some(self.width)),
+        };
+        Some(
+            size.map(|(ow, oh)| format!("{w}×{h} to {ow}×{oh}"))
+                .map_err(option_reason),
+        )
+    }
+
+    /// The configured output folder, else the folder `input` is in. A file lying directly in the
+    /// temp folder (a pasted image) has its results in [`paste::results_dir`] instead, where
+    /// they are not cleaned away.
     pub fn output_dir_for(&self, input: &Path) -> PathBuf {
-        self.output_dir
-            .clone()
-            .unwrap_or_else(|| input.parent().map(Path::to_path_buf).unwrap_or_default())
+        if let Some(dir) = &self.output_dir {
+            return dir.clone();
+        }
+        let parent = input.parent().unwrap_or(Path::new(""));
+        if parent == std::env::temp_dir() {
+            paste::results_dir()
+        } else {
+            parent.to_path_buf()
+        }
+    }
+}
+
+/// Why a size cannot be worked out, for people.
+fn option_reason(e: ScaleUpError) -> String {
+    match e {
+        ScaleUpError::InvalidOption(m) => m,
+        other => other.to_string(),
     }
 }
 
@@ -642,6 +682,9 @@ pub struct AppState {
     pub try_several: TrySeveral,
     /// The run in progress is a Try several queue: its end says how many fills finished.
     pub fill_queue: bool,
+    /// The furthest the run in progress has got (`0..=1`), so that the overall progress does not
+    /// go back with every phase: see [`AppState::overall_progress`]. Zero outside a run.
+    pub progress_floor: f32,
 }
 
 /// What a selected or dropped path means: a folder is a batch, a supported image a single run.
@@ -661,6 +704,9 @@ const MAX_LOG_LINES: usize = 1000;
 /// Folds one worker event into the state; the returned toast, if any, is for the user to see.
 pub fn apply_event(state: &mut AppState, ev: WorkerEvent) -> Option<Toast> {
     let toast = reduce(state, ev);
+    if !matches!(state.status, Status::Running { .. }) {
+        state.progress_floor = 0.0;
+    }
     if state.log.len() > MAX_LOG_LINES {
         state.log.drain(..state.log.len() - MAX_LOG_LINES);
     }
@@ -678,11 +724,26 @@ fn reduce(state: &mut AppState, ev: WorkerEvent) -> Option<Toast> {
             percent,
             phase,
         } => {
+            // A queue's fills are one file each: every fill counts from zero again.
+            let new_fill = matches!(&state.status, Status::Running { phase: old, .. }
+                if fill_prefix(old) != fill_prefix(&phase));
+            // The extension of a single image ends at 100%: the upscaling after it has to count
+            // from zero, or the whole of it would read 100%.
+            let upscale_after_extend = files <= 1
+                && phase.ends_with("Upscaling")
+                && matches!(&state.status, Status::Running { phase: old, .. }
+                    if old.ends_with("Extending"));
+            if new_fill || upscale_after_extend {
+                state.progress_floor = 0.0;
+            }
             state.status = Status::Running {
                 file,
                 files,
                 percent,
                 phase,
+            };
+            if let Some(f) = state.status.overall() {
+                state.progress_floor = state.progress_floor.max(f);
             }
         }
         WorkerEvent::FileDone { output, step } => {
@@ -692,10 +753,11 @@ fn reduce(state: &mut AppState, ev: WorkerEvent) -> Option<Toast> {
             }
         }
         WorkerEvent::FileFailed { input, error } => {
+            // The log and the status keep the whole path; the toast has room for the name.
             let text = format!("{}: {error}", input.display());
             state.log.push(text.clone());
-            state.last_file_error = Some(text.clone());
-            return Some(Toast::error(text));
+            state.last_file_error = Some(text);
+            return Some(Toast::error(format!("{}: {error}", file_name(&input))));
         }
         WorkerEvent::AllDone { done, failed } => {
             state.stopping = false;
@@ -715,12 +777,12 @@ fn reduce(state: &mut AppState, ev: WorkerEvent) -> Option<Toast> {
                 });
             }
             return Some(if failed > 0 {
-                Toast::error(format!("{done} done, {failed} failed"))
+                Toast::error(format!("{done} saved, {failed} failed"))
             } else {
-                Toast::success(format!(
-                    "Done: {done} file{}",
-                    if done == 1 { "" } else { "s" }
-                ))
+                Toast::success(match &state.last_result {
+                    Some(path) if done == 1 => format!("Saved {}", file_name(path)),
+                    _ => format!("Saved {done} images"),
+                })
             });
         }
         WorkerEvent::Stopped {
@@ -846,6 +908,17 @@ pub fn with_extend_of(settings: &Settings, step: &Settings) -> Settings {
 }
 
 impl AppState {
+    /// How far the run or download is, `0..=1`. Within a run it only goes back where a full count
+    /// starts again: at each fill of a queue, and when a single image is upscaled after it was
+    /// extended.
+    pub fn overall_progress(&self) -> Option<f32> {
+        let now = self.status.overall()?;
+        Some(match self.status {
+            Status::Running { .. } => now.max(self.progress_floor),
+            _ => now,
+        })
+    }
+
     /// The status bar text.
     pub fn status_line(&self) -> String {
         if self.stopping {
@@ -859,6 +932,24 @@ impl AppState {
 impl Status {
     pub fn is_running(&self) -> bool {
         matches!(self, Status::Downloading { .. } | Status::Running { .. })
+    }
+
+    /// How far the run or download is, `0..=1`: for a run over several files, the files done
+    /// plus the current one's share. `None` when there is nothing to measure. The current file's
+    /// share goes back when a phase starts counting again: see [`AppState::overall_progress`].
+    pub fn overall(&self) -> Option<f32> {
+        let f = match *self {
+            Status::Running {
+                file,
+                files,
+                percent,
+                ..
+            } if files > 1 => (file as f32 + percent / 100.0) / files as f32,
+            Status::Running { percent, .. } => percent / 100.0,
+            Status::Downloading { done, total } if total > 0 => done as f32 / total as f32,
+            _ => return None,
+        };
+        Some(f.clamp(0.0, 1.0))
     }
 
     /// One line for the status bar.
@@ -880,16 +971,39 @@ impl Status {
             Status::Running {
                 file, files, phase, ..
             } => format!("{phase} (file {} of {files})", file + 1),
-            Status::Done(path) => format!(
-                "Saved {}",
-                path.file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy()
-            ),
+            Status::Done(path) => format!("Saved {}", file_name(path)),
             Status::Error(message) => message.clone(),
             Status::Stopped { done, total } => format!("Stopped after {done} of {total}"),
         }
     }
+}
+
+/// The name of `path` without its folders; the whole path when it has none.
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The `Fill 2 of 3` a fill queue puts before each phase.
+fn fill_prefix(phase: &str) -> Option<&str> {
+    phase.split_once(": ").map(|(fill, _)| fill)
+}
+
+/// The time left for a run that is `fraction` done after `elapsed_s` seconds: `about 25 s left`
+/// (in steps of 5 s) or `about 3 min left`. `None` while there is too little to go by.
+pub fn eta_text(elapsed_s: f32, fraction: f32) -> Option<String> {
+    if elapsed_s < 3.0 || fraction < 0.05 {
+        return None;
+    }
+    let left = elapsed_s * (1.0 - fraction.min(1.0)) / fraction;
+    let seconds = ((left / 5.0).round() as u32).max(1) * 5;
+    Some(if seconds < 60 {
+        format!("about {seconds} s left")
+    } else {
+        format!("about {} min left", (left / 60.0).round().max(1.0))
+    })
 }
 
 #[cfg(test)]
@@ -1150,7 +1264,7 @@ mod tests {
         // An ordinary run keeps its wording.
         let mut st = AppState::default();
         let toast = apply_event(&mut st, WorkerEvent::AllDone { done: 2, failed: 0 }).unwrap();
-        assert_eq!(toast.text, "Done: 2 files");
+        assert_eq!(toast.text, "Saved 2 images");
         // A stopped queue says what became of its fills; an ordinary stopped run has no toast.
         let stop = |fill_queue, done, failed| {
             let mut st = AppState {
@@ -1964,6 +2078,186 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(with_extend_of(&now, &upscaled), now);
+    }
+
+    #[test]
+    fn the_end_of_a_run_says_what_was_saved() {
+        let end = |done, failed| {
+            let mut st = AppState::default();
+            apply_event(
+                &mut st,
+                WorkerEvent::FileDone {
+                    output: PathBuf::from("a/b/cat_4x.png"),
+                    step: None,
+                },
+            );
+            apply_event(&mut st, WorkerEvent::AllDone { done, failed })
+                .unwrap()
+                .text
+        };
+        assert_eq!(end(1, 0), "Saved cat_4x.png");
+        assert_eq!(end(3, 0), "Saved 3 images");
+        assert_eq!(end(2, 1), "2 saved, 1 failed");
+    }
+
+    #[test]
+    fn a_failed_file_toasts_its_name_and_logs_its_path() {
+        let mut st = AppState::default();
+        let input = Path::new("some").join("folder").join("a.png");
+        let toast = apply_event(
+            &mut st,
+            WorkerEvent::FileFailed {
+                input: input.clone(),
+                error: "bad".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(toast.text, "a.png: bad");
+        assert_eq!(st.log, [format!("{}: bad", input.display())]);
+    }
+
+    #[test]
+    fn output_summary_says_the_result_size() {
+        let s = Settings::default();
+        let line = |s: &Settings, source| s.output_summary(source).map(Result::unwrap);
+        let source = Some([1200, 800]);
+        assert_eq!(line(&s, source).unwrap(), "1200×800 to 4800×3200");
+        assert_eq!(line(&s, None).unwrap(), "Each image 4×");
+        let double = Settings {
+            scale: Some(2),
+            double: true,
+            ..s.clone()
+        };
+        assert_eq!(line(&double, source).unwrap(), "1200×800 to 4800×3200");
+        assert_eq!(line(&double, None).unwrap(), "Each image 4×");
+        let width = Settings {
+            use_width: true,
+            width: 600,
+            ..s.clone()
+        };
+        assert_eq!(line(&width, source).unwrap(), "1200×800 to 600×400");
+        assert_eq!(line(&width, None).unwrap(), "Each image 600 px wide");
+        let nothing = Settings {
+            scale: None,
+            ..s.clone()
+        };
+        assert_eq!(line(&nothing, source), None);
+        assert_eq!(line(&nothing, None), None);
+        let extending = Settings {
+            extend_enabled: true,
+            ..s
+        };
+        assert_eq!(
+            extending.output_summary(source),
+            extending.extend_summary(source)
+        );
+        assert!(extending.output_summary(source).is_some());
+    }
+
+    #[test]
+    fn overall_progress_never_goes_back_within_a_run() {
+        let mut st = AppState::default();
+        assert_eq!(st.overall_progress(), None);
+        let progress = |st: &mut AppState, file, files, percent, phase: &str| {
+            apply_event(
+                st,
+                WorkerEvent::Progress {
+                    file,
+                    files,
+                    percent,
+                    phase: phase.into(),
+                },
+            );
+            st.overall_progress().unwrap()
+        };
+        assert_eq!(progress(&mut st, 0, 2, 50.0, "Extending"), 0.25);
+        // Upscaling counts its own tiles from zero: the raw value goes back, the shown one not.
+        assert_eq!(progress(&mut st, 0, 2, 0.0, "Upscaling"), 0.25);
+        assert_eq!(st.status.overall(), Some(0.0));
+        assert_eq!(progress(&mut st, 1, 2, 50.0, "Upscaling"), 0.75);
+        apply_event(&mut st, WorkerEvent::AllDone { done: 2, failed: 0 });
+        assert_eq!(st.progress_floor, 0.0);
+        assert_eq!(st.overall_progress(), None);
+        // The next run starts low again.
+        assert_eq!(progress(&mut st, 0, 1, 10.0, "Upscaling"), 0.1);
+    }
+
+    #[test]
+    fn upscaling_an_extended_image_counts_from_zero() {
+        for prefix in ["", "Fill 1 of 2: "] {
+            let mut st = AppState::default();
+            let mut progress = |percent, phase: &str| {
+                apply_event(
+                    &mut st,
+                    WorkerEvent::Progress {
+                        file: 0,
+                        files: 1,
+                        percent,
+                        phase: format!("{prefix}{phase}"),
+                    },
+                );
+                st.overall_progress().unwrap()
+            };
+            assert_eq!(progress(100.0, "Extending"), 1.0);
+            assert_eq!(progress(0.0, "Upscaling"), 0.0);
+            assert_eq!(progress(30.0, "Upscaling"), 0.3);
+            assert_eq!(progress(0.0, "Upscaling"), 0.3);
+            assert_eq!(progress(100.0, "Saving"), 1.0);
+        }
+    }
+
+    #[test]
+    fn each_fill_of_a_queue_counts_from_zero() {
+        let mut st = AppState::default();
+        let mut progress = |percent, phase: &str| {
+            apply_event(
+                &mut st,
+                WorkerEvent::Progress {
+                    file: 0,
+                    files: 1,
+                    percent,
+                    phase: phase.into(),
+                },
+            );
+            st.overall_progress().unwrap()
+        };
+        assert_eq!(progress(100.0, "Fill 1 of 2: Saving"), 1.0);
+        assert_eq!(progress(0.0, "Fill 2 of 2: Loading image"), 0.0);
+        assert_eq!(progress(40.0, "Fill 2 of 2: Upscaling"), 0.4);
+        assert_eq!(progress(0.0, "Fill 2 of 2: Saving"), 0.4);
+    }
+
+    #[test]
+    fn a_download_has_a_fraction_once_its_size_is_known() {
+        let downloading = |done, total| Status::Downloading { done, total }.overall();
+        assert_eq!(downloading(1, 4), Some(0.25));
+        assert_eq!(downloading(1, 0), None);
+        assert_eq!(Status::Idle.overall(), None);
+    }
+
+    #[test]
+    fn eta_waits_for_enough_to_go_by() {
+        assert_eq!(eta_text(2.9, 0.5), None);
+        assert_eq!(eta_text(10.0, 0.04), None);
+        let eta = |elapsed, fraction| eta_text(elapsed, fraction).unwrap();
+        assert_eq!(eta(10.0, 0.5), "about 10 s left");
+        assert_eq!(eta(12.0, 0.5), "about 10 s left");
+        assert_eq!(eta(13.0, 0.5), "about 15 s left");
+        assert_eq!(eta(10.0, 1.0), "about 5 s left");
+        assert_eq!(eta(58.0, 0.5), "about 1 min left");
+        assert_eq!(eta(60.0, 0.25), "about 3 min left");
+    }
+
+    #[test]
+    fn a_pasted_image_saves_next_to_nothing_temporary() {
+        let pasted = std::env::temp_dir().join("scaleup-paste-1.png");
+        let mut st = Settings::default();
+        assert_eq!(st.output_dir_for(&pasted), paste::results_dir());
+        // A folder below the temp folder is an ordinary folder.
+        let below = std::env::temp_dir().join("work").join("a.png");
+        assert_eq!(st.output_dir_for(&below), std::env::temp_dir().join("work"));
+        st.output_dir = Some(PathBuf::from("out"));
+        assert_eq!(st.output_dir_for(&pasted), PathBuf::from("out"));
     }
 
     #[test]

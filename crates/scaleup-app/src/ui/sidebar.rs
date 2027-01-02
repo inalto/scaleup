@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use scaleup_core::registry::SOURCE_HUB;
-use scaleup_core::{DeviceInfo, DeviceKind, Fill, ModelEntry, Registry};
+use scaleup_core::{DeviceInfo, DeviceKind, Fill, ModelEntry, ModelKind, Registry};
 
 use crate::state::{AppState, ExtendMode, FillChoice, Mode, Settings, TrySeveral};
 use crate::ui::theme;
@@ -74,18 +74,41 @@ fn format_label(format: &str) -> &'static str {
     }
 }
 
-/// One model of a picker: the NC badge when it is not for commercial use, the name, the licence.
+/// One model of a picker: the name, the NC badge when it is not for commercial use, then the
+/// scale of an upscaler, the licence and the size of a model not yet downloaded.
 /// Returns the response of the name, for a hover text.
-fn model_row(ui: &mut egui::Ui, selected: &mut String, entry: &ModelEntry) -> egui::Response {
+fn model_row(
+    ui: &mut egui::Ui,
+    selected: &mut String,
+    entry: &ModelEntry,
+    registry: &Registry,
+) -> egui::Response {
     ui.horizontal(|ui| {
+        let name = ui.selectable_value(selected, entry.id.clone(), &entry.name);
         if !entry.commercial {
             nc_badge(ui);
         }
-        let name = ui.selectable_value(selected, entry.id.clone(), &entry.name);
-        ui.weak(&entry.license);
+        ui.weak(model_detail(entry, registry.is_downloaded(&entry.id)));
         name
     })
     .inner
+}
+
+/// `4× · MIT · 5 MB`: the size only while the model is not downloaded, no scale for a fill.
+fn model_detail(e: &ModelEntry, downloaded: bool) -> String {
+    let mut parts = Vec::new();
+    if e.kind == ModelKind::Upscale {
+        parts.push(format!("{}×", e.scale));
+    }
+    parts.push(e.license.clone());
+    if !downloaded {
+        parts.push(format!("{:.0} MB", megabytes(e)));
+    }
+    parts.join(" · ")
+}
+
+fn megabytes(e: &ModelEntry) -> f64 {
+    e.size_bytes as f64 / (1024.0 * 1024.0)
 }
 
 /// The name shown for the selected model: catalogue name, or a custom file name.
@@ -124,6 +147,7 @@ fn fill_width(ui: &egui::Ui) -> f32 {
 fn model_picker(
     ui: &mut egui::Ui,
     st: &mut AppState,
+    registry: &Registry,
     entries: &[ModelEntry],
     out: &mut SidebarOutput,
 ) {
@@ -133,8 +157,7 @@ fn model_picker(
         .horizontal(|ui| {
             let title = ui.strong("Model");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .link("Manage…")
+                if theme::link_button(ui, "Manage models…")
                     .on_hover_text("Download or delete the models of the catalogue")
                     .clicked()
                 {
@@ -148,12 +171,13 @@ fn model_picker(
         .width(fill_width(ui))
         .selected_text(model_title(&s.model_id, entries))
         .height(420.0)
+        .truncate()
         .show_ui(ui, |ui| {
             ui.set_min_width(330.0);
             let [free, nc_models, hub] = groups(entries);
             ui.weak("Free for any use");
             for e in free {
-                model_row(ui, &mut s.model_id, e);
+                model_row(ui, &mut s.model_id, e, registry);
             }
             ui.separator();
             let nc = egui::CollapsingHeader::new("Non-commercial")
@@ -161,7 +185,7 @@ fn model_picker(
                 .show(ui, |ui| {
                     ui.weak("These licenses forbid commercial use of the results.");
                     for e in nc_models {
-                        model_row(ui, &mut s.model_id, e);
+                        model_row(ui, &mut s.model_id, e, registry);
                     }
                 });
             if nc.header_response.clicked() {
@@ -171,22 +195,28 @@ fn model_picker(
                 ui.separator();
                 ui.weak("From OpenModelDB");
                 for e in hub {
-                    model_row(ui, &mut s.model_id, e);
+                    model_row(ui, &mut s.model_id, e, registry);
                 }
             }
         })
         .response
         .labelled_by(title.id);
-    ui.horizontal(|ui| {
-        if ui.link("Browse OpenModelDB…").clicked() {
+    if let Some(e) = entries.iter().find(|e| e.id == s.model_id)
+        && !registry.is_downloaded(&e.id)
+    {
+        ui.weak(download_note(e));
+    }
+    ui.horizontal_wrapped(|ui| {
+        if theme::link_button(ui, "Browse OpenModelDB…").clicked() {
             out.open_hub = true;
         }
-        if ui
-            .link("Custom file…")
-            .on_hover_text("Use a model file from this computer (.onnx or .param)")
+        if theme::link_button(ui, "Custom file…")
+            .on_hover_text(
+                "Use a model file from this computer (.onnx, .param, .pth or .safetensors)",
+            )
             .clicked()
             && let Some(p) = rfd::FileDialog::new()
-                .add_filter("Model", &["onnx", "param"])
+                .add_filter("Model", &["onnx", "param", "pth", "safetensors"])
                 .pick_file()
         {
             s.model_id = p.to_string_lossy().into_owned();
@@ -202,29 +232,102 @@ fn model_picker(
     }
 }
 
-fn output_options(ui: &mut egui::Ui, st: &mut AppState) {
-    let s = &mut st.settings;
-    theme::section(ui, "Output");
-    ui.add_enabled_ui(!s.use_width, |ui| {
+/// The one "Size" row: a scale, a width of your own, or no upscaling at all.
+fn size_row(ui: &mut egui::Ui, s: &mut Settings) {
+    fn chip(ui: &mut egui::Ui, on: bool, text: &str) -> egui::Response {
+        ui.add(egui::Button::selectable(on, text).frame_when_inactive(true))
+    }
+    let label = ui
+        .horizontal(|ui| {
+            let label = row_label(ui, "Size");
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for v in [2, 3, 4] {
+                    let on = !s.use_width && s.scale == Some(v);
+                    if chip(ui, on, &format!("{v}×")).clicked() {
+                        s.use_width = false;
+                        s.scale = Some(v);
+                    }
+                }
+                if chip(ui, s.use_width, "Width").clicked() {
+                    s.use_width = true;
+                }
+                let on = !s.use_width && s.scale.is_none();
+                if chip(ui, on, "None")
+                    .on_hover_text("Only extend the canvas: nothing is upscaled.")
+                    .clicked()
+                {
+                    s.use_width = false;
+                    s.scale = None;
+                }
+            });
+            label
+        })
+        .inner;
+    if s.use_width {
         ui.horizontal(|ui| {
-            row_label(ui, "Scale");
-            for v in [2, 3, 4] {
-                ui.radio_value(&mut s.scale, Some(v), format!("{v}×"));
-            }
-            ui.radio_value(&mut s.scale, None, "None")
-                .on_hover_text("Only extend the canvas: nothing is upscaled.");
+            ui.add_space(LABEL_WIDTH + ui.spacing().item_spacing.x);
+            let width = egui::DragValue::new(&mut s.width)
+                .range(16..=32768)
+                .suffix(" px");
+            ui.add(width)
+                .labelled_by(label.id)
+                .on_hover_text("Output width, 16 to 32768 px. The height follows the image.");
         });
-    });
+    }
+}
+
+/// Whether `input` is a pasted image: a `scaleup-paste-*` file lying in the temp folder.
+fn is_pasted(input: &Path) -> bool {
+    input.parent() == Some(std::env::temp_dir().as_path())
+        && input
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("scaleup-paste-"))
+}
+
+/// Where the results go: the chosen folder, else the one beside the input.
+fn save_to(ui: &mut egui::Ui, st: &mut AppState) {
+    // The results of an image in the temp folder (a pasted one) go elsewhere: say where.
+    let beside = match &st.mode {
+        Some(Mode::Single(p)) => p.parent().map(Path::to_path_buf),
+        Some(Mode::Batch(p)) => Some(p.clone()),
+        None => None,
+    };
+    let elsewhere = beside
+        .map(|dir| (st.settings.output_dir_for(&dir.join("image")), dir))
+        .and_then(|(results, dir)| (results != dir).then_some(results));
+    let s = &mut st.settings;
     ui.horizontal(|ui| {
-        row_label(ui, "Width");
-        ui.checkbox(&mut s.use_width, "Custom");
-        let width = egui::DragValue::new(&mut s.width)
-            .range(16..=32768)
-            .suffix(" px");
-        ui.add_enabled(s.use_width, width)
-            .on_hover_text("Output width in pixels; the height follows the image.")
-            .on_disabled_hover_text("Tick Custom to set the output width instead of a scale.");
+        row_label(ui, "Save to");
+        if ui.button("Choose…").clicked()
+            && let Some(d) = rfd::FileDialog::new().pick_folder()
+        {
+            s.output_dir = Some(d);
+        }
+        if s.output_dir.is_some()
+            && theme::link_button(ui, "Use input folder")
+                .on_hover_text("Save next to the input again")
+                .clicked()
+        {
+            s.output_dir = None;
+        }
     });
+    match s.output_dir.as_ref().or(elsewhere.as_ref()) {
+        Some(d) => {
+            let full = d.to_string_lossy();
+            ui.label(elide_middle(&full, 36))
+                .on_hover_text(full.as_ref());
+        }
+        None => {
+            ui.weak("Same folder as the input");
+        }
+    }
+}
+
+fn output_options(ui: &mut egui::Ui, st: &mut AppState) {
+    theme::section(ui, "Output");
+    let s = &mut st.settings;
+    size_row(ui, s);
     ui.horizontal(|ui| {
         let label = row_label(ui, "Format");
         egui::ComboBox::from_id_salt("format")
@@ -237,12 +340,25 @@ fn output_options(ui: &mut egui::Ui, st: &mut AppState) {
             .response
             .labelled_by(label.id);
     });
+    // One setting, two meanings: PNG loses nothing, so there it is how hard to compress.
+    let (name, hover) = if format_label(&s.format) == "PNG" {
+        (
+            "Effort",
+            "PNG is lossless. Higher effort gives a smaller file and takes longer.",
+        )
+    } else {
+        (
+            "Quality",
+            "Higher keeps more detail and gives a larger file.",
+        )
+    };
     ui.horizontal(|ui| {
-        let label = row_label(ui, "Quality");
+        let label = row_label(ui, name);
         ui.add(egui::Slider::new(&mut s.quality, 1..=100))
             .labelled_by(label.id)
-            .on_hover_text("JPEG and WebP quality. For PNG, higher means smaller and slower.");
+            .on_hover_text(hover);
     });
+    save_to(ui, st);
 }
 
 fn gpu_label(gpu: &str, devices: &[DeviceInfo]) -> String {
@@ -301,67 +417,67 @@ fn advanced(ui: &mut egui::Ui, st: &mut AppState, out: &mut SidebarOutput) {
                     }
                 })
                 .response
-                .labelled_by(label.id);
+                .labelled_by(label.id)
+                .on_hover_text("Where the model runs. Auto picks the fastest device found.");
             out.device_changed = s.gpu != before;
         });
         ui.checkbox(&mut s.tta, "Test-time augmentation (8× slower)")
             .on_hover_text("Runs the model on eight flipped and rotated copies and averages them.");
         ui.checkbox(&mut s.double, "Double upscale")
             .on_hover_text("Runs the model twice: a 4× model gives 16×.");
-        ui.checkbox(&mut s.overwrite, "Overwrite existing files");
-        ui.horizontal(|ui| {
-            row_label(ui, "Save to");
-            if ui.button("Choose…").clicked()
-                && let Some(d) = rfd::FileDialog::new().pick_folder()
-            {
-                s.output_dir = Some(d);
-            }
-            if s.output_dir.is_some()
-                && ui
-                    .link("Reset")
-                    .on_hover_text("Save next to the input again")
-                    .clicked()
-            {
-                s.output_dir = None;
-            }
-        });
-        match &s.output_dir {
-            Some(d) => {
-                let full = d.to_string_lossy();
-                ui.label(elide_middle(&full, 36))
-                    .on_hover_text(full.as_ref());
-            }
-            None => {
-                ui.weak("The folder of the input");
-            }
-        }
+        ui.checkbox(&mut s.overwrite, "Overwrite existing files")
+            .on_hover_text(
+                "Off: a single image gets a number added to its name, and a folder run skips \
+                 files already done.",
+            );
     });
 }
 
-/// The Start button's text: `Extend` when nothing is upscaled, and it says when the run will
-/// download a model first.
-pub fn start_label(s: &Settings, registry: &Registry) -> &'static str {
+/// What the Start button does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartKind {
+    Upscale,
+    Extend,
+    ExtendUpscale,
+    DownloadUpscale,
+    DownloadExtend,
+    DownloadExtendUpscale,
+}
+
+impl StartKind {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Upscale => "Upscale",
+            Self::Extend => "Extend",
+            Self::ExtendUpscale => "Extend and upscale",
+            Self::DownloadUpscale => "Download and upscale",
+            Self::DownloadExtend => "Download and extend",
+            Self::DownloadExtendUpscale => "Download, extend and upscale",
+        }
+    }
+}
+
+/// The Start button's action: extending, upscaling or both, and whether the run downloads a model
+/// first.
+pub fn start_label(s: &Settings, registry: &Registry) -> StartKind {
     let missing = |id: &str| registry.get(id).is_some() && !registry.is_downloaded(id);
     let ai = s.extend_enabled && Fill::parse(&s.extend_fill) == Ok(Fill::Ai);
-    if !s.upscales() {
-        return if ai && missing(&s.extend_model) {
-            "Download and extend"
-        } else {
-            "Extend"
-        };
-    }
-    if missing(&s.model_id) || (ai && missing(&s.extend_model)) {
-        "Download and start"
-    } else {
-        "Upscale"
+    let download = (s.upscales() && missing(&s.model_id)) || (ai && missing(&s.extend_model));
+    match (s.upscales(), s.extend_enabled, download) {
+        (false, _, false) => StartKind::Extend,
+        (false, _, true) => StartKind::DownloadExtend,
+        (true, false, false) => StartKind::Upscale,
+        (true, false, true) => StartKind::DownloadUpscale,
+        (true, true, false) => StartKind::ExtendUpscale,
+        (true, true, true) => StartKind::DownloadExtendUpscale,
     }
 }
 
 /// The Extend only button's text. It never reads as the Start button does, which says `Extend`
-/// with the scale "None".
+/// with the size "None".
 pub fn extend_label(s: &Settings, registry: &Registry) -> &'static str {
     match start_label(&s.extend_only(), registry) {
-        "Download and extend" => "Download and extend only",
+        StartKind::DownloadExtend => "Download and extend only",
         _ => "Extend only",
     }
 }
@@ -448,14 +564,19 @@ const FILLS: [(&str, &str); 5] = [
     ("Transparent", "transparent"),
 ];
 
+/// The entry of [`FILLS`] that `fill` is: by what it means, and any colour is "Colour".
+fn fill_index(fill: &str) -> Option<usize> {
+    let fill = Fill::parse(fill).ok()?;
+    FILLS
+        .iter()
+        .position(|(_, value)| match Fill::parse(value) {
+            Ok(Fill::Color(_)) => matches!(fill, Fill::Color(_)),
+            value => value.as_ref() == Ok(&fill),
+        })
+}
+
 fn fill_label(fill: &str) -> &'static str {
-    match Fill::parse(fill) {
-        Ok(Fill::Color(_)) => "Colour",
-        _ => FILLS
-            .iter()
-            .find(|(_, v)| v.eq_ignore_ascii_case(fill.trim()))
-            .map_or("?", |(label, _)| label),
-    }
+    fill_index(fill).map_or("?", |i| FILLS[i].0)
 }
 
 fn side_value(ui: &mut egui::Ui, name: &str, v: &mut f32, mode: ExtendMode) {
@@ -477,6 +598,17 @@ fn side_value(ui: &mut egui::Ui, name: &str, v: &mut f32, mode: ExtendMode) {
 
 const ASPECTS: [(u32, u32); 5] = [(1, 1), (4, 3), (3, 2), (16, 9), (9, 16)];
 
+/// One number of the custom aspect ratio, with a name of its own for screen readers.
+fn ratio_value(ui: &mut egui::Ui, name: &str, v: &mut u32) {
+    let resp = ui.add(egui::DragValue::new(v).range(1..=100));
+    let (enabled, value) = (resp.enabled(), f64::from(*v));
+    resp.widget_info(|| {
+        let mut info = egui::WidgetInfo::drag_value(enabled, value);
+        info.label = Some(name.into());
+        info
+    });
+}
+
 fn extend_section(
     ui: &mut egui::Ui,
     st: &mut AppState,
@@ -488,116 +620,109 @@ fn extend_section(
     let mode = st.mode.clone();
     let try_several_state = &mut st.try_several;
     let s = &mut st.settings;
-    egui::CollapsingHeader::new(egui::RichText::new("Extend canvas").strong())
-        .default_open(s.extend_enabled)
-        .show(ui, |ui| {
-            ui.checkbox(&mut s.extend_enabled, "Add canvas");
-            ui.add_enabled_ui(s.extend_enabled, |ui| {
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut s.extend_mode, ExtendMode::Pixels, "Pixels");
-                    ui.radio_value(&mut s.extend_mode, ExtendMode::Percent, "Percent");
-                    ui.radio_value(&mut s.extend_mode, ExtendMode::Aspect, "Aspect");
-                });
-                if s.extend_mode == ExtendMode::Aspect {
-                    ui.horizontal_wrapped(|ui| {
-                        for (w, h) in ASPECTS {
-                            ui.selectable_value(&mut s.extend_aspect, (w, h), format!("{w}:{h}"));
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        let label = row_label(ui, "Custom");
-                        ui.add(egui::DragValue::new(&mut s.extend_aspect.0).range(1..=100))
-                            .labelled_by(label.id);
-                        ui.label(":");
-                        ui.add(egui::DragValue::new(&mut s.extend_aspect.1).range(1..=100))
-                            .labelled_by(label.id);
-                    });
-                } else {
-                    ui.checkbox(&mut s.extend_linked, "Same on every side");
-                    let mode = s.extend_mode;
-                    if s.extend_linked {
-                        ui.horizontal(|ui| {
-                            side_value(ui, "Each side", &mut s.extend_left, mode);
-                        });
-                    } else {
-                        egui::Grid::new("extend_sides").show(ui, |ui| {
-                            side_value(ui, "Left", &mut s.extend_left, mode);
-                            side_value(ui, "Top", &mut s.extend_top, mode);
-                            ui.end_row();
-                            side_value(ui, "Right", &mut s.extend_right, mode);
-                            side_value(ui, "Bottom", &mut s.extend_bottom, mode);
-                            ui.end_row();
-                        });
-                    }
-                }
-                ui.horizontal(|ui| {
-                    let label = row_label(ui, "Fill");
-                    egui::ComboBox::from_id_salt("extend_fill")
-                        .selected_text(fill_label(&s.extend_fill))
-                        .show_ui(ui, |ui| {
-                            let current = fill_label(&s.extend_fill);
-                            for (label, value) in FILLS {
-                                if ui.selectable_label(current == label, label).clicked()
-                                    && current != label
-                                {
-                                    s.extend_fill = value.into();
-                                }
-                            }
-                        })
-                        .response
-                        .labelled_by(label.id);
-                    if let Ok(Fill::Color(mut rgb)) = Fill::parse(&s.extend_fill)
-                        && ui.color_edit_button_srgb(&mut rgb).changed()
-                    {
-                        let [r, g, b] = rgb;
-                        s.extend_fill = format!("#{r:02x}{g:02x}{b:02x}");
-                    }
-                });
-                if Fill::parse(&s.extend_fill) == Ok(Fill::Ai) {
-                    inpainter_picker(ui, &mut s.extend_model, registry);
-                }
-                let blocker = if running {
-                    Some("A run is in progress".to_string())
-                } else if mode.is_none() {
-                    Some("Open an image or a folder first".to_string())
-                } else {
-                    s.extend_blocker(source)
-                };
-                let size = egui::vec2(ui.available_width(), 28.0);
-                let button = egui::Button::new(extend_label(s, registry));
-                let resp = ui.add_enabled(blocker.is_none(), |ui: &mut egui::Ui| {
-                    ui.add_sized(size, button)
-                });
-                if resp
-                    .on_hover_text("Extends the canvas without upscaling. Upscale does both.")
-                    .on_disabled_hover_text(blocker.unwrap_or_default())
-                    .clicked()
-                {
-                    out.extend = true;
-                }
-                try_several(
-                    ui,
-                    s,
-                    try_several_state,
-                    registry,
-                    TryContext {
-                        mode: mode.as_ref(),
-                        source,
-                        running,
-                    },
-                    out,
-                );
-            });
-            match s.extend_summary(source) {
-                Some(Ok(text)) => {
-                    ui.label(text);
-                }
-                Some(Err(e)) => {
-                    ui.colored_label(ui.visuals().error_fg_color, e);
-                }
-                None => {}
+    ui.checkbox(
+        &mut s.extend_enabled,
+        egui::RichText::new("Extend canvas").strong(),
+    );
+    if !s.extend_enabled {
+        ui.weak("Adds canvas around the image before upscaling.");
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.radio_value(&mut s.extend_mode, ExtendMode::Pixels, "Pixels");
+        ui.radio_value(&mut s.extend_mode, ExtendMode::Percent, "Percent");
+        ui.radio_value(&mut s.extend_mode, ExtendMode::Aspect, "Aspect");
+    });
+    if s.extend_mode == ExtendMode::Aspect {
+        ui.horizontal_wrapped(|ui| {
+            for (w, h) in ASPECTS {
+                ui.selectable_value(&mut s.extend_aspect, (w, h), format!("{w}:{h}"));
             }
         });
+        ui.horizontal(|ui| {
+            row_label(ui, "Custom");
+            ratio_value(ui, "Ratio width", &mut s.extend_aspect.0);
+            ui.label(":");
+            ratio_value(ui, "Ratio height", &mut s.extend_aspect.1);
+        });
+    } else {
+        ui.checkbox(&mut s.extend_linked, "Same on every side");
+        let mode = s.extend_mode;
+        if s.extend_linked {
+            ui.horizontal(|ui| {
+                side_value(ui, "Each side", &mut s.extend_left, mode);
+            });
+        } else {
+            egui::Grid::new("extend_sides").show(ui, |ui| {
+                side_value(ui, "Left", &mut s.extend_left, mode);
+                side_value(ui, "Top", &mut s.extend_top, mode);
+                ui.end_row();
+                side_value(ui, "Right", &mut s.extend_right, mode);
+                side_value(ui, "Bottom", &mut s.extend_bottom, mode);
+                ui.end_row();
+            });
+        }
+    }
+    ui.horizontal(|ui| {
+        let label = row_label(ui, "Fill");
+        egui::ComboBox::from_id_salt("extend_fill")
+            .selected_text(fill_label(&s.extend_fill))
+            .show_ui(ui, |ui| {
+                let current = fill_index(&s.extend_fill);
+                for (i, (label, value)) in FILLS.into_iter().enumerate() {
+                    let on = current == Some(i);
+                    if ui.selectable_label(on, label).clicked() && !on {
+                        s.extend_fill = value.into();
+                    }
+                }
+            })
+            .response
+            .labelled_by(label.id);
+        if let Ok(Fill::Color(mut rgb)) = Fill::parse(&s.extend_fill)
+            && ui.color_edit_button_srgb(&mut rgb).changed()
+        {
+            let [r, g, b] = rgb;
+            s.extend_fill = format!("#{r:02x}{g:02x}{b:02x}");
+        }
+    });
+    if Fill::parse(&s.extend_fill) == Ok(Fill::Ai) {
+        inpainter_picker(ui, &mut s.extend_model, registry);
+    }
+    let blocker = if running {
+        Some("A run is in progress".to_string())
+    } else if mode.is_none() {
+        Some(NOTHING_OPEN.to_string())
+    } else {
+        s.extend_blocker(source)
+    };
+    let size = egui::vec2(ui.available_width(), 28.0);
+    let button = egui::Button::new(extend_label(s, registry));
+    let resp = ui.add_enabled(blocker.is_none(), |ui: &mut egui::Ui| {
+        ui.add_sized(size, button)
+    });
+    if resp
+        .on_hover_text("Extends the canvas without upscaling.")
+        .on_disabled_hover_text(blocker.unwrap_or_default())
+        .clicked()
+    {
+        out.extend = true;
+    }
+    try_several(
+        ui,
+        s,
+        try_several_state,
+        registry,
+        TryContext {
+            mode: mode.as_ref(),
+            source,
+            running,
+        },
+        out,
+    );
+    // The sizes are on the status line above the Start button; what is wrong also shows here.
+    if let Some(Err(e)) = s.extend_summary(source) {
+        ui.colored_label(ui.visuals().error_fg_color, e);
+    }
 }
 
 fn inpainter_picker(ui: &mut egui::Ui, selected: &mut String, registry: &Registry) {
@@ -607,9 +732,10 @@ fn inpainter_picker(ui: &mut egui::Ui, selected: &mut String, registry: &Registr
         egui::ComboBox::from_id_salt("extend_model")
             .width(fill_width(ui))
             .selected_text(entry.map_or(selected.as_str(), |e| e.name.as_str()))
+            .truncate()
             .show_ui(ui, |ui| {
                 for e in registry.inpainters() {
-                    model_row(ui, selected, e).on_hover_text(&e.notes);
+                    model_row(ui, selected, e, registry).on_hover_text(&e.notes);
                 }
             })
             .response
@@ -627,10 +753,7 @@ fn inpainter_picker(ui: &mut egui::Ui, selected: &mut String, registry: &Registr
 
 /// `Downloads 196 MB on first use.`
 fn download_note(e: &ModelEntry) -> String {
-    format!(
-        "Downloads {:.0} MB on first use.",
-        e.size_bytes as f64 / (1024.0 * 1024.0)
-    )
+    format!("Downloads {:.0} MB on first use.", megabytes(e))
 }
 
 /// What the Try several button needs to know besides the settings.
@@ -727,81 +850,155 @@ fn fill_row(ui: &mut egui::Ui, offer: &FillOffer, on: &mut bool, registry: &Regi
     changed
 }
 
+/// Shown, and said on the disabled buttons, while there is nothing to work on.
+const NOTHING_OPEN: &str = "Open an image or a folder first";
+
+/// The line above the Start button.
+enum Note {
+    /// Why Start cannot be pressed, the run in progress, or what it will make.
+    Plain(String),
+    Error(String),
+}
+
+/// What the line above the Start button says: the run's progress, else why Start cannot be
+/// pressed, else the size and format of the result.
+fn note(st: &AppState, invalid: Option<&str>) -> Note {
+    if st.status.is_running() {
+        return Note::Plain(st.status_line());
+    }
+    let s = &st.settings;
+    let summary = s.output_summary(st.source_size);
+    // A summary that cannot be made is worth more than "open an image".
+    if let Some(Err(e)) = &summary {
+        return Note::Error(invalid.map_or_else(|| e.clone(), str::to_owned));
+    }
+    if let Some(why) = invalid {
+        return Note::Plain(why.to_owned());
+    }
+    if st.mode.is_none() {
+        return Note::Plain(NOTHING_OPEN.into());
+    }
+    let format = format_label(&s.format);
+    // A single image whose size is not known yet must not read as a folder ("Each image").
+    let unsized_image =
+        matches!(st.mode, Some(Mode::Single(_))) && st.source_size.is_none() && !s.extend_enabled;
+    match summary {
+        Some(Ok(size)) if !unsized_image => Note::Plain(format!("{size} · {format}")),
+        _ => Note::Plain(format.into()),
+    }
+}
+
+fn shortcut(ctx: &egui::Context, modifiers: egui::Modifiers, key: egui::Key) -> String {
+    ctx.format_shortcut(&egui::KeyboardShortcut::new(modifiers, key))
+}
+
+/// The Start button, or Stop while a run is in progress, under the line that says what it does.
+fn actions(ui: &mut egui::Ui, st: &AppState, registry: &Registry, out: &mut SidebarOutput) {
+    let invalid = st.settings.start_blocker(st.source_size);
+    ui.add_space(8.0);
+    // One line, always there, so the button never moves.
+    let text = match note(st, invalid.as_deref()) {
+        Note::Plain(text) => egui::RichText::new(text).weak(),
+        Note::Error(text) => egui::RichText::new(text).color(ui.visuals().error_fg_color),
+    };
+    ui.add(egui::Label::new(text).truncate());
+    let size = egui::vec2(ui.available_width(), 40.0);
+    if st.status.is_running() {
+        let text = match st.overall_progress() {
+            _ if st.stopping => "Stopping…".to_string(),
+            Some(f) => format!("Stop · {:.0}%", f * 100.0),
+            None => "Stop".to_string(),
+        };
+        let button = egui::Button::new(egui::RichText::new(text).size(16.0).strong());
+        if ui
+            .add_enabled(!st.stopping, |ui: &mut egui::Ui| ui.add_sized(size, button))
+            .on_hover_text("Stop the run (Esc)")
+            .clicked()
+        {
+            out.stop = true;
+        }
+    } else {
+        let label = start_label(&st.settings, registry).text();
+        let enabled = st.mode.is_some() && invalid.is_none();
+        // The accent marks an action that can be taken; a disabled one stays neutral.
+        let button = if enabled {
+            theme::primary_button(label)
+        } else {
+            egui::Button::new(egui::RichText::new(label).size(16.0).strong())
+        };
+        let resp = ui.add_enabled(enabled, |ui: &mut egui::Ui| ui.add_sized(size, button));
+        let key = shortcut(ui.ctx(), egui::Modifiers::COMMAND, egui::Key::Enter);
+        let why = invalid.unwrap_or_else(|| NOTHING_OPEN.into());
+        if resp
+            .on_hover_text(format!("{label} ({key})"))
+            .on_disabled_hover_text(why)
+            .clicked()
+        {
+            out.start = true;
+        }
+    }
+    ui.add_space(8.0);
+}
+
+/// The two Open buttons and what is open.
+fn image_section(ui: &mut egui::Ui, st: &AppState, out: &mut SidebarOutput) {
+    theme::section(ui, "Image");
+    let command = egui::Modifiers::COMMAND;
+    let open = shortcut(ui.ctx(), command, egui::Key::O);
+    let folder = shortcut(ui.ctx(), command | egui::Modifiers::SHIFT, egui::Key::O);
+    ui.columns(2, |cols| {
+        let size = egui::vec2(cols[0].available_width(), 28.0);
+        if cols[0]
+            .add_sized(size, egui::Button::new("Open image…"))
+            .on_hover_text(format!("Open an image ({open})"))
+            .clicked()
+            && let Some(p) = pick_image()
+        {
+            out.picked = Some(p);
+        }
+        if cols[1]
+            .add_sized(size, egui::Button::new("Open folder…"))
+            .on_hover_text(format!("Open a folder of images ({folder})"))
+            .clicked()
+            && let Some(p) = rfd::FileDialog::new().pick_folder()
+        {
+            out.picked = Some(p);
+        }
+    });
+    match &st.mode {
+        Some(Mode::Single(p)) | Some(Mode::Batch(p)) => {
+            let full = p.to_string_lossy();
+            let shown = if is_pasted(p) {
+                "Pasted image".to_string()
+            } else {
+                elide_middle(&full, 40)
+            };
+            ui.label(shown).on_hover_text(full.as_ref());
+        }
+        None => {
+            ui.weak("No image open");
+        }
+    }
+}
+
 pub fn show(ui: &mut egui::Ui, st: &mut AppState, registry: &Registry) -> SidebarOutput {
     let mut out = SidebarOutput::default();
     let running = st.status.is_running();
     let entries: Vec<ModelEntry> = registry.upscalers().cloned().collect();
-    let invalid = st.settings.start_blocker(st.source_size);
 
     egui::Panel::bottom("sidebar_actions")
         .show_separator_line(false)
-        .show(ui, |ui| {
-            ui.add_space(8.0);
-            let size = egui::vec2(ui.available_width(), 40.0);
-            if running {
-                let text = if st.stopping { "Stopping…" } else { "Stop" };
-                let button = egui::Button::new(egui::RichText::new(text).size(16.0).strong());
-                let enabled = !st.stopping;
-                if ui
-                    .add_enabled(enabled, |ui: &mut egui::Ui| ui.add_sized(size, button))
-                    .on_hover_text("Stop the run (Esc)")
-                    .clicked()
-                {
-                    out.stop = true;
-                }
-            } else {
-                let label = start_label(&st.settings, registry);
-                let enabled = st.mode.is_some() && invalid.is_none();
-                // The accent marks an action that can be taken; a disabled one stays neutral.
-                let button = if enabled {
-                    theme::primary_button(label)
-                } else {
-                    egui::Button::new(egui::RichText::new(label).size(16.0).strong())
-                };
-                let resp = ui.add_enabled(enabled, |ui: &mut egui::Ui| ui.add_sized(size, button));
-                let why = invalid
-                    .clone()
-                    .unwrap_or_else(|| "Select an image or a folder first".into());
-                if resp.on_disabled_hover_text(why).clicked() {
-                    out.start = true;
-                }
-            }
-            ui.add_space(8.0);
-        });
+        .show(ui, |ui| actions(ui, st, registry, &mut out));
 
     egui::CentralPanel::default().show(ui, |ui| {
         egui::ScrollArea::vertical().show(ui, |ui| {
+            if running {
+                ui.weak("Settings are locked while a run is in progress.");
+            }
             ui.add_enabled_ui(!running, |ui| {
-                theme::section(ui, "Image");
-                ui.columns(2, |cols| {
-                    let size = egui::vec2(cols[0].available_width(), 28.0);
-                    if cols[0]
-                        .add_sized(size, egui::Button::new("Select Image"))
-                        .clicked()
-                        && let Some(p) = pick_image()
-                    {
-                        out.picked = Some(p);
-                    }
-                    if cols[1]
-                        .add_sized(size, egui::Button::new("Select Folder"))
-                        .clicked()
-                        && let Some(p) = rfd::FileDialog::new().pick_folder()
-                    {
-                        out.picked = Some(p);
-                    }
-                });
-                match &st.mode {
-                    Some(Mode::Single(p)) | Some(Mode::Batch(p)) => {
-                        let full = p.to_string_lossy();
-                        ui.label(elide_middle(&full, 40))
-                            .on_hover_text(full.as_ref());
-                    }
-                    None => {
-                        ui.weak("No image selected");
-                    }
-                }
+                image_section(ui, st, &mut out);
                 ui.add_space(SECTION_GAP);
-                model_picker(ui, st, &entries, &mut out);
+                model_picker(ui, st, registry, &entries, &mut out);
                 ui.add_space(SECTION_GAP);
                 output_options(ui, st);
                 ui.add_space(SECTION_GAP);
@@ -879,19 +1076,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let reg = Registry::with_dir(dir.path().to_path_buf());
         let mut s = Settings::default();
-        assert_eq!(start_label(&s, &reg), "Download and start");
+        assert_eq!(start_label(&s, &reg), StartKind::DownloadUpscale);
         s.model_id = dir.path().join("mine.onnx").to_string_lossy().into_owned();
-        assert_eq!(start_label(&s, &reg), "Upscale");
+        assert_eq!(start_label(&s, &reg), StartKind::Upscale);
         s.extend_enabled = true;
         assert_eq!(s.extend_fill, "ai");
-        assert_eq!(start_label(&s, &reg), "Download and start");
+        assert_eq!(start_label(&s, &reg), StartKind::DownloadExtendUpscale);
         s.extend_fill = "mirror".into();
-        assert_eq!(start_label(&s, &reg), "Upscale");
+        assert_eq!(start_label(&s, &reg), StartKind::ExtendUpscale);
         s.extend_fill = "ai".into();
         std::fs::write(reg.local_path("lama-512"), b"x").unwrap();
-        assert_eq!(start_label(&s, &reg), "Upscale");
+        assert_eq!(s.scale, Some(4));
+        assert_eq!(start_label(&s, &reg), StartKind::ExtendUpscale);
         s.extend_model = "migan-512-places2".into();
-        assert_eq!(start_label(&s, &reg), "Download and start");
+        assert_eq!(start_label(&s, &reg), StartKind::DownloadExtendUpscale);
     }
 
     #[test]
@@ -903,13 +1101,13 @@ mod tests {
             extend_enabled: true,
             ..Settings::default()
         };
-        assert_eq!(start_label(&s, &reg), "Download and start");
+        assert_eq!(start_label(&s, &reg), StartKind::DownloadExtendUpscale);
         assert_eq!(extend_label(&s, &reg), "Download and extend only");
         std::fs::write(reg.local_path("lama-512"), b"x").unwrap();
         assert_eq!(extend_label(&s, &reg), "Extend only");
-        // With the scale "None" Start says "Extend": the two buttons still differ.
+        // With the size "None" Start says "Extend": the two buttons still differ.
         s.scale = None;
-        assert_ne!(start_label(&s, &reg), extend_label(&s, &reg));
+        assert_ne!(start_label(&s, &reg).text(), extend_label(&s, &reg));
     }
 
     #[test]
@@ -922,15 +1120,15 @@ mod tests {
             extend_enabled: true,
             ..Settings::default()
         };
-        assert_eq!(start_label(&s, &reg), "Download and extend");
+        assert_eq!(start_label(&s, &reg), StartKind::DownloadExtend);
         std::fs::write(reg.local_path("lama-512"), b"x").unwrap();
-        assert_eq!(start_label(&s, &reg), "Extend");
+        assert_eq!(start_label(&s, &reg), StartKind::Extend);
         s.extend_fill = "mirror".into();
         s.extend_model = "migan-512-places2".into();
-        assert_eq!(start_label(&s, &reg), "Extend");
+        assert_eq!(start_label(&s, &reg), StartKind::Extend);
         // A custom width upscales: the model is needed again.
         s.use_width = true;
-        assert_eq!(start_label(&s, &reg), "Download and start");
+        assert_eq!(start_label(&s, &reg), StartKind::DownloadExtendUpscale);
     }
 
     #[test]
@@ -1061,6 +1259,8 @@ mod tests {
         }
         assert_eq!(fill_label("#102030"), "Colour");
         assert_eq!(fill_label("AI"), "AI (inpainting)");
+        assert_eq!(fill_label(" Mirror "), "Mirror");
+        assert_eq!(fill_index("nonsense"), None);
     }
 
     /// Draws the sidebar with the Extend section open and the compare view of an extended result
@@ -1210,6 +1410,7 @@ mod tests {
                             running: false,
                             step: None,
                             step_settings: None,
+                            progress: None,
                         },
                     );
                 },
@@ -1230,6 +1431,281 @@ mod tests {
         let file = out.join("extend-compare.png");
         harness.render().expect("render").save(&file).unwrap();
         eprintln!("wrote {}", file.display());
+    }
+
+    #[test]
+    fn every_start_has_its_own_words() {
+        use StartKind::*;
+        let texts = [
+            Upscale,
+            Extend,
+            ExtendUpscale,
+            DownloadUpscale,
+            DownloadExtend,
+            DownloadExtendUpscale,
+        ]
+        .map(StartKind::text);
+        assert_eq!(
+            texts,
+            [
+                "Upscale",
+                "Extend",
+                "Extend and upscale",
+                "Download and upscale",
+                "Download and extend",
+                "Download, extend and upscale",
+            ]
+        );
+    }
+
+    type Sidebar = egui_kittest::Harness<'static, (AppState, Registry)>;
+
+    /// The sidebar alone, tall enough to show all of it. The registry's folder does not exist, so
+    /// no model counts as downloaded.
+    fn sidebar(st: AppState) -> Sidebar {
+        let reg = Registry::with_dir(std::env::temp_dir().join("scaleup-no-models-here"));
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size([320.0, 1400.0])
+            .build_ui_state(
+                |ui, (st, reg): &mut (AppState, Registry)| {
+                    show(ui, st, reg);
+                },
+                (st, reg),
+            );
+        harness.run_steps(3);
+        harness
+    }
+
+    fn opened(settings: Settings) -> AppState {
+        AppState {
+            settings,
+            mode: Some(Mode::Single(PathBuf::from("a.png"))),
+            source_size: Some([100, 50]),
+            ..AppState::default()
+        }
+    }
+
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT as _, Queryable as _};
+
+    #[test]
+    fn the_line_above_the_button_says_why_it_is_disabled_or_what_comes_out() {
+        let mut harness = sidebar(AppState::default());
+        harness.get_by_label("Open an image or a folder first");
+        harness.get_by_label("No image open");
+        harness.get_by_label("Open image…");
+        harness.get_by_label("Open folder…");
+        *harness.state_mut() = (opened(Settings::default()), harness.state().1.clone());
+        harness.run_steps(2);
+        harness.get_by_label("100×50 to 400×200 · PNG");
+        assert!(
+            harness
+                .query_by_label("Open an image or a folder first")
+                .is_none()
+        );
+        harness.state_mut().0.settings.scale = None;
+        harness.state_mut().0.settings.format = "jpg".into();
+        harness.run_steps(2);
+        harness.get_by_label("Turn on Extend canvas or choose a scale");
+        // An extension that cannot be made: the line says so, the section says it too.
+        harness.state_mut().0.settings = Settings {
+            extend_enabled: true,
+            extend_left: 5000.0,
+            ..Settings::default()
+        };
+        harness.run_steps(2);
+        let why = harness.state().0.settings.start_blocker(Some([100, 50]));
+        harness.get_by_label(&why.unwrap());
+    }
+
+    #[test]
+    fn the_size_line_of_a_folder_and_of_an_image_not_yet_read() {
+        let line = |st: &AppState| match note(st, None) {
+            Note::Plain(text) | Note::Error(text) => text,
+        };
+        let mut st = opened(Settings::default());
+        st.source_size = None;
+        assert_eq!(line(&st), "PNG");
+        st.mode = Some(Mode::Batch(PathBuf::from("dir")));
+        st.settings.format = "webp".into();
+        assert_eq!(line(&st), "Each image 4× · WebP");
+    }
+
+    #[test]
+    fn a_run_shows_its_progress_and_says_the_settings_are_locked() {
+        let mut st = opened(Settings::default());
+        let locked = "Settings are locked while a run is in progress.";
+        assert!(sidebar(st.clone()).query_by_label(locked).is_none());
+        st.status = crate::state::Status::Running {
+            file: 0,
+            files: 1,
+            percent: 42.0,
+            phase: "Upscaling".into(),
+        };
+        let mut harness = sidebar(st);
+        harness.get_by_label(locked);
+        harness.get_by_label("Upscaling");
+        harness.get_by_label("Stop · 42%");
+        harness.state_mut().0.stopping = true;
+        harness.run_steps(2);
+        // The line above the button and the button itself, which waits for the worker.
+        let stopping: Vec<_> = harness.get_all_by_label("Stopping…").collect();
+        assert_eq!(stopping.len(), 2);
+        assert!(stopping.iter().any(|n| n.accesskit_node().is_disabled()));
+    }
+
+    #[test]
+    fn one_size_row_picks_a_scale_a_width_or_nothing() {
+        let mut harness = sidebar(opened(Settings::default()));
+        let size = |h: &Sidebar| {
+            let s = &h.state().0.settings;
+            (s.use_width, s.scale)
+        };
+        // The width field, named by the row, shows only while "Width" is the choice.
+        let field = |h: &Sidebar| h.get_by_label("Size").accesskit_node().role();
+        assert_eq!(field(&harness), Role::Label);
+        harness.get_by_label("Width").click();
+        harness.run_steps(2);
+        assert!(size(&harness).0);
+        assert_eq!(field(&harness), Role::SpinButton);
+        harness.get_by_label("2×").click();
+        harness.run_steps(2);
+        assert_eq!(size(&harness), (false, Some(2)));
+        assert_eq!(field(&harness), Role::Label);
+        harness.get_by_label("None").click();
+        harness.run_steps(2);
+        assert_eq!(size(&harness), (false, None));
+    }
+
+    #[test]
+    fn save_to_is_in_output_and_the_quality_row_is_named_for_the_format() {
+        let mut harness = sidebar(opened(Settings::default()));
+        // Nothing under Advanced needs opening to find it.
+        harness.get_by_label("Same folder as the input");
+        assert!(harness.query_by_label("Use input folder").is_none());
+        assert!(harness.query_by_label("Quality").is_none());
+        harness.get_all_by_label("Effort").next().unwrap();
+        harness.state_mut().0.settings.format = "jpg".into();
+        harness.state_mut().0.settings.output_dir = Some(PathBuf::from("out"));
+        harness.run_steps(2);
+        harness.get_all_by_label("Quality").next().unwrap();
+        harness.get_by_label("Use input folder").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().0.settings.output_dir, None);
+    }
+
+    #[test]
+    fn a_pasted_image_is_named_so_and_shows_where_it_is_saved() {
+        let mut st = opened(Settings::default());
+        let pasted = std::env::temp_dir().join("scaleup-paste-1.png");
+        let dir = st.settings.output_dir_for(&pasted);
+        st.mode = Some(Mode::Single(pasted));
+        let harness = sidebar(st);
+        harness.get_by_label("Pasted image");
+        harness.get_by_label(&elide_middle(&dir.to_string_lossy(), 36));
+        assert!(harness.query_by_label("Same folder as the input").is_none());
+    }
+
+    #[test]
+    fn save_to_names_the_folder_for_anything_in_the_temp_folder() {
+        let temp = std::env::temp_dir();
+        for mode in [Mode::Single(temp.join("photo.png")), Mode::Batch(temp)] {
+            let mut st = opened(Settings::default());
+            st.mode = Some(mode);
+            let harness = sidebar(st);
+            let dir = crate::paste::results_dir();
+            harness.get_by_label(&elide_middle(&dir.to_string_lossy(), 36));
+            assert!(harness.query_by_label("Same folder as the input").is_none());
+            assert!(harness.query_by_label("Pasted image").is_none());
+        }
+    }
+
+    #[test]
+    fn a_model_not_yet_downloaded_says_so_under_the_picker() {
+        let harness = sidebar(opened(Settings::default()));
+        let reg = &harness.state().1;
+        let entry = reg.get("realesr-general-x4v3").unwrap();
+        harness.get_by_label(&download_note(entry));
+        harness.get_by_label("Manage models…");
+        harness.get_by_label("Custom file…");
+        assert_eq!(
+            model_detail(entry, true),
+            format!("{}× · {}", entry.scale, entry.license)
+        );
+        assert!(model_detail(entry, false).ends_with(" MB"));
+        let fill = reg.get("lama-512").unwrap();
+        assert!(model_detail(fill, true).starts_with(&fill.license));
+    }
+
+    #[test]
+    fn the_aspect_fields_have_names_of_their_own() {
+        let harness = sidebar(opened(Settings {
+            extend_enabled: true,
+            extend_mode: ExtendMode::Aspect,
+            ..Settings::default()
+        }));
+        for (name, value) in [("Ratio width", 16.0), ("Ratio height", 9.0)] {
+            let node = harness.get_by_label(name);
+            let node = node.accesskit_node();
+            assert_eq!(node.role(), Role::SpinButton);
+            assert_eq!(node.numeric_value(), Some(value));
+        }
+    }
+
+    /// The Extend canvas controls come and go with its checkbox, and with the chip on the stage,
+    /// which only turns the setting on.
+    #[test]
+    fn extend_canvas_shows_its_controls_when_it_is_on() {
+        use crate::ui::compare::{CompareView, StageInput};
+        use crate::worker::Which;
+
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Registry::with_dir(dir.path().to_path_buf());
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size([1200.0, 900.0])
+            .build_ui_state(
+                |ui, (view, st, reg): &mut (CompareView, AppState, Registry)| {
+                    egui::Panel::left("side").exact_size(320.0).show(ui, |ui| {
+                        show(ui, st, reg);
+                    });
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        view.show(
+                            ui,
+                            StageInput {
+                                settings: &mut st.settings,
+                                registry: reg,
+                                single: true,
+                                running: false,
+                                step: None,
+                                step_settings: None,
+                                progress: None,
+                            },
+                        );
+                    });
+                },
+                (CompareView::default(), opened(Settings::default()), reg),
+            );
+        let ctx = harness.ctx.clone();
+        let image = egui::ColorImage::filled([100, 50], egui::Color32::GRAY);
+        let none = scaleup_core::Margins::default();
+        harness
+            .state_mut()
+            .0
+            .set(&ctx, Which::Before, image, [100, 50], none);
+        harness.run_steps(3);
+        let off = "Adds canvas around the image before upscaling.";
+        harness.get_by_label(off);
+        assert!(harness.query_by_label("Fill").is_none());
+        harness.get_by_label("Extend canvas").click();
+        harness.run_steps(3);
+        harness.get_by_label("Fill");
+        harness.get_by_label("Extend canvas").click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Fill").is_none());
+        harness.get_by_label("Extend canvas…").click();
+        harness.run_steps(3);
+        harness.get_by_label("Fill");
+        assert!(harness.query_by_label(off).is_none());
     }
 
     #[test]

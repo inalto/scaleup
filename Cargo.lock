@@ -4002,6 +4002,7 @@ name = "scaleup-app"
 version = "0.5.0"
 dependencies = [
  "arboard",
+ "dirs",
  "eframe",
  "egui_kittest",
  "image",
