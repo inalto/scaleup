@@ -100,5 +100,38 @@
     "author": "Foolhardy",
     "arch": "RRDBNet",
     "scale": 4
+  },
+  {
+    "id": "realesr-general-wdn-x4v3",
+    "file": "realesr-general-wdn-x4v3.pth",
+    "url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-wdn-x4v3.pth",
+    "license": "BSD-3-Clause",
+    "license_url": "https://raw.githubusercontent.com/xinntao/Real-ESRGAN/master/LICENSE",
+    "commercial": true,
+    "author": "Xintao Wang et al.",
+    "arch": "SRVGGNetCompact",
+    "scale": 4
+  },
+  {
+    "id": "2xNomosUni_span_multijpg_ldl",
+    "file": "2xNomosUni_span_multijpg_ldl.pth",
+    "url": "https://drive.usercontent.google.com/download?id=1TpqLUsHvqgbnpGr8hOE47BYIH3zqBDpu&export=download",
+    "license": "CC-BY-4.0",
+    "license_url": "https://creativecommons.org/licenses/by/4.0/legalcode.txt",
+    "commercial": true,
+    "author": "Philip Hofmann (Helaman)",
+    "arch": "SPAN",
+    "scale": 2
+  },
+  {
+    "id": "1xDeJPG_realplksr_otf",
+    "file": "1xDeJPG_realplksr_otf.pth",
+    "url": "https://github.com/Phhofm/models/releases/download/1xDeJPG_realplksr_otf/1xDeJPG_realplksr_otf.pth",
+    "license": "CC-BY-4.0",
+    "license_url": "https://creativecommons.org/licenses/by/4.0/legalcode.txt",
+    "commercial": true,
+    "author": "Philip Hofmann (Helaman)",
+    "arch": "RealPLKSR",
+    "scale": 1
   }
 ]

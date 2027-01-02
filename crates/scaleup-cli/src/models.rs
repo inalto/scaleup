@@ -36,14 +36,23 @@ macro_rules! licenses {
 }
 
 licenses!(
+    "1xDeJPG_realplksr_otf",
+    "1xDeNoise_realplksr_otf",
+    "2xNomosUni_span_multijpg_ldl",
+    "2x_Text2HD_RealPLKSR",
     "4x-UltraSharp",
+    "4x-UltraSharpV2_Lite",
+    "4xNomos2_hq_mosr",
     "4xNomosUni_span_multijpg",
+    "4xNomosWebPhoto_RealPLKSR",
+    "4xNomosWebPhoto_esrgan",
     "4xRealWebPhoto_v4_dat2",
     "4x_foolhardy_Remacri",
     "lama-512",
     "lama-manga",
     "migan-512-places2",
     "realesr-animevideov3",
+    "realesr-general-wdn-x4v3",
     "realesr-general-x4v3",
     "realesrgan-x2plus",
     "realesrgan-x4plus-anime",

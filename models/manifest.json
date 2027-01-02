@@ -16,7 +16,7 @@
         "fast",
         "default"
       ],
-      "notes": "xinntao/Real-ESRGAN; non-wdn weights only (no denoise-strength companion)",
+      "notes": "xinntao/Real-ESRGAN, non-wdn weights; realesr-general-wdn-x4v3 is the weak-denoise companion (the two are not blended)",
       "good_for": "Photos with little time or no GPU: small and fast, slightly softer."
     },
     {
@@ -134,6 +134,153 @@
       ],
       "notes": "by Foolhardy; non-commercial use only",
       "good_for": "Photos that must look very sharp. Non-commercial use only."
+    },
+    {
+      "id": "4xNomosWebPhoto_esrgan",
+      "name": "Nomos WebPhoto ESRGAN",
+      "arch": "RRDBNet",
+      "scale": 4,
+      "license": "CC-BY-4.0",
+      "commercial": true,
+      "size_bytes": 67003044,
+      "url": "https://github.com/inalto/scaleup/releases/download/models-v1/4xNomosWebPhoto_esrgan.onnx",
+      "sha256": "e29f473727ee0e32416d3a2d2642568e0159e2608d67236193772fced8696121",
+      "tags": [
+        "photo"
+      ],
+      "notes": "by Philip Hofmann (Helaman), Phhofm/models release 4xNomosWebPhoto_esrgan; CC-BY-4.0 per the OpenModelDB card (the author's release text says \"CC-BY-0.4\")",
+      "good_for": "Photos from the web: downscaled, recompressed JPEG/WebP, blur and noise."
+    },
+    {
+      "id": "4x-UltraSharpV2_Lite",
+      "name": "UltraSharp V2 Lite",
+      "arch": "RealPLKSR",
+      "scale": 4,
+      "license": "CC-BY-NC-SA-4.0",
+      "commercial": false,
+      "size_bytes": 29911078,
+      "url": "https://huggingface.co/Kim2091/UltraSharpV2/resolve/2d1db39ff692c111da92112d49f833e4ad7035ae/4x-UltraSharpV2_Lite_fp32_op17.onnx",
+      "sha256": "ba692ad6c7b59bdebbaa9951c9ef5295a6d69e7444f1c46824c3cafdaab067a8",
+      "tags": [
+        "photo",
+        "noncommercial"
+      ],
+      "notes": "by Kim2091 (Kim2091/UltraSharpV2 on Hugging Face), the author's own ONNX file; non-commercial use only",
+      "good_for": "Photos, illustrations and AI-generated images; faster successor of UltraSharp. Non-commercial use only."
+    },
+    {
+      "id": "realesr-general-wdn-x4v3",
+      "name": "Real-ESRGAN General (keeps grain)",
+      "arch": "SRVGGNetCompact",
+      "scale": 4,
+      "license": "BSD-3-Clause",
+      "commercial": true,
+      "size_bytes": 4871515,
+      "url": "https://github.com/inalto/scaleup/releases/download/models-v1/realesr-general-wdn-x4v3.onnx",
+      "sha256": "32905aa70bcb9716bdb6c40f5ef40bc338443acc193a00e2910cb1fe8a571748",
+      "tags": [
+        "photo",
+        "fast"
+      ],
+      "notes": "xinntao/Real-ESRGAN, weak-denoise (wdn) weights; exported to ONNX with tools/export_onnx.py",
+      "good_for": "Like the default model but with weak denoising: keeps grain and fine texture."
+    },
+    {
+      "id": "2xNomosUni_span_multijpg_ldl",
+      "name": "Nomos Uni SPAN 2x multi-JPEG",
+      "arch": "SPAN",
+      "scale": 2,
+      "license": "CC-BY-4.0",
+      "commercial": true,
+      "size_bytes": 1662512,
+      "url": "https://github.com/inalto/scaleup/releases/download/models-v1/2xNomosUni_span_multijpg_ldl.onnx",
+      "sha256": "933b632930c89a365876e0bcefc231239c1baa1b894549254e8016709cc13763",
+      "tags": [
+        "photo",
+        "fast"
+      ],
+      "notes": "by Philip Hofmann (Helaman), OpenModelDB 2x-NomosUni-span-multijpg-ldl; exported to ONNX with tools/export_onnx.py from the .pth with sha256 bc5fa00b9ee304301a616163275e34421bb507586176db4387239fa3a87e6bb6",
+      "good_for": "Fast general 2x that also cleans JPEG damage."
+    },
+    {
+      "id": "4xNomos2_hq_mosr",
+      "name": "Nomos2 HQ MoSR",
+      "arch": "MoSR",
+      "scale": 4,
+      "license": "CC-BY-4.0",
+      "commercial": true,
+      "size_bytes": 17288863,
+      "url": "https://github.com/inalto/scaleup/releases/download/models-v1/4xNomos2_hq_mosr.onnx",
+      "sha256": "f31fde6bd0e3475759aa5677d37b43b4e660d75e3629cd096bbc590feb746808",
+      "tags": [
+        "photo"
+      ],
+      "notes": "by Philip Hofmann (Helaman), Phhofm/models release 4xNomos2_hq_mosr; CC-BY-4.0 per the OpenModelDB card (the author's release text says \"CC-BY-0.4\")",
+      "good_for": "Clean, good-quality photos; not for noisy or JPEG-damaged input."
+    },
+    {
+      "id": "4xNomosWebPhoto_RealPLKSR",
+      "name": "Nomos WebPhoto RealPLKSR",
+      "arch": "RealPLKSR",
+      "scale": 4,
+      "license": "CC-BY-4.0",
+      "commercial": true,
+      "size_bytes": 29805849,
+      "url": "https://github.com/inalto/scaleup/releases/download/models-v1/4xNomosWebPhoto_RealPLKSR.onnx",
+      "sha256": "146669e66cd3b22a4b97b0cf83f9bb2bcf20cd4ffd51fe76f91b95a4a8002df6",
+      "tags": [
+        "photo"
+      ],
+      "notes": "by Philip Hofmann (Helaman), Phhofm/models release 4xNomosWebPhoto_RealPLKSR",
+      "good_for": "Photos from the web with realistic damage; sharper than the ESRGAN version at under half the size."
+    },
+    {
+      "id": "2x_Text2HD_RealPLKSR",
+      "name": "Text2HD 2x",
+      "arch": "RealPLKSR",
+      "scale": 2,
+      "license": "CC-BY-SA-4.0",
+      "commercial": true,
+      "size_bytes": 29722757,
+      "url": "https://github.com/inalto/scaleup/releases/download/models-v1/2x_Text2HD_RealPLKSR.onnx",
+      "sha256": "5fcc9496a6ea19bb17e178288fe40e7544105102d8d35f7d341b8b45ae286a3d",
+      "tags": [
+        "text"
+      ],
+      "notes": "by starinspace, starinspace/StarinspaceUpscale release Models, file 2x_Text2HD_v.1-RealPLKSR.onnx (unmodified upstream ONNX, renamed)",
+      "good_for": "Blurry scanned text, books and documents."
+    },
+    {
+      "id": "1xDeNoise_realplksr_otf",
+      "name": "DeNoise 1x",
+      "arch": "RealPLKSR",
+      "scale": 1,
+      "license": "CC-BY-4.0",
+      "commercial": true,
+      "size_bytes": 29874321,
+      "url": "https://github.com/inalto/scaleup/releases/download/models-v1/1xDeNoise_realplksr_otf.onnx",
+      "sha256": "fa7a85412634b30e078299aafc9a9d4074358f1a5abcd8f17a8355715a258c51",
+      "tags": [
+        "photo"
+      ],
+      "notes": "by Philip Hofmann (Helaman), Phhofm/models release 1xDeNoise_realplksr_otf",
+      "good_for": "Removes sensor noise at the same size, before upscaling."
+    },
+    {
+      "id": "1xDeJPG_realplksr_otf",
+      "name": "DeJPG 1x",
+      "arch": "RealPLKSR",
+      "scale": 1,
+      "license": "CC-BY-4.0",
+      "commercial": true,
+      "size_bytes": 29661379,
+      "url": "https://github.com/inalto/scaleup/releases/download/models-v1/1xDeJPG_realplksr_otf.onnx",
+      "sha256": "eee514e61a45ab2c57b3b1bc73dafefa12bc9019bd4cb8b55b90323dd8505673",
+      "tags": [
+        "photo"
+      ],
+      "notes": "by Philip Hofmann (Helaman), Phhofm/models release 1xDeJPG_realplksr_otf; the .pth exported to ONNX with tools/export_onnx.py (a converted form)",
+      "good_for": "Removes JPEG blocks and ringing at the same size, before upscaling."
     },
     {
       "id": "lama-512",

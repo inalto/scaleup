@@ -86,6 +86,15 @@ id, so check the license before using their output.
 | `4xNomosUni_span_multijpg` | 4× | CC-BY-4.0 | yes |
 | `4x-UltraSharp` | 4× | CC-BY-NC-SA-4.0 | no |
 | `4x_foolhardy_Remacri` | 4× | CC-BY-NC-SA-4.0 | no |
+| `4xNomosWebPhoto_esrgan` | 4× | CC-BY-4.0 | yes |
+| `4x-UltraSharpV2_Lite` | 4× | CC-BY-NC-SA-4.0 | no |
+| `realesr-general-wdn-x4v3` (fast) | 4× | BSD-3-Clause | yes |
+| `2xNomosUni_span_multijpg_ldl` (fast) | 2× | CC-BY-4.0 | yes |
+| `4xNomos2_hq_mosr` | 4× | CC-BY-4.0 | yes |
+| `4xNomosWebPhoto_RealPLKSR` | 4× | CC-BY-4.0 | yes |
+| `2x_Text2HD_RealPLKSR` | 2× | CC-BY-SA-4.0 | yes |
+| `1xDeNoise_realplksr_otf` | 1× | CC-BY-4.0 | yes |
+| `1xDeJPG_realplksr_otf` | 1× | CC-BY-4.0 | yes |
 
 Your own `.onnx` files work with `-n path/to/model.onnx`; folders of ncnn `.param`/`.bin` pairs
 (for example an existing Upscayl models folder) are added with `scaleup models import <dir>`.

@@ -1169,7 +1169,7 @@ mod tests {
     fn manifest_parses_and_has_default_tag() {
         let dir = tempfile::tempdir().unwrap();
         let reg = Registry::with_dir(dir.path().to_path_buf());
-        assert_eq!(reg.entries().len(), 11);
+        assert_eq!(reg.entries().len(), 20);
         let defaults = |it: Vec<&ModelEntry>| {
             it.into_iter()
                 .filter(|e| e.tags.iter().any(|t| t == "default"))

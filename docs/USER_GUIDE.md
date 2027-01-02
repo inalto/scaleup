@@ -14,6 +14,14 @@ brackets is the command-line spelling, the app exposes the same setting in its s
 | JPEG-heavy web images | `4xNomosUni_span_multijpg` | trained on compression artefacts |
 | only 2× needed | `realesrgan-x2plus` | native 2× (no downscale after a 4× run) |
 | maximum sharpness, personal use | `4x-UltraSharp`, `4x_foolhardy_Remacri` | non-commercial licenses |
+| photos, illustrations and AI-generated images, personal use | `4x-UltraSharpV2_Lite` | faster successor of UltraSharp; non-commercial license |
+| photos from the web: downscaled, recompressed, blurry or noisy | `4xNomosWebPhoto_RealPLKSR`, `4xNomosWebPhoto_esrgan` | trained on that damage; the RealPLKSR one is sharper and under half the size |
+| clean, good-quality photos | `4xNomos2_hq_mosr` | not for noisy or JPEG-damaged input |
+| photos where the default smooths away grain | `realesr-general-wdn-x4v3` | weak denoising: keeps grain and fine texture |
+| JPEG damage, only 2× needed | `2xNomosUni_span_multijpg_ldl` | fast general 2× |
+| blurry scanned text, books and documents | `2x_Text2HD_RealPLKSR` | 2×, trained for text |
+| sensor noise, size unchanged | `1xDeNoise_realplksr_otf` | 1× clean-up, before upscaling |
+| JPEG blocks and ringing, size unchanged | `1xDeJPG_realplksr_otf` | 1× clean-up, before upscaling |
 
 `scaleup models list` prints the catalogue; `scaleup models info <id>` prints the license text.
 
@@ -27,7 +35,7 @@ the model author; when in doubt use a BSD or CC-BY model.
 
 ## Scale versus custom width
 
-Every model has a native scale (2× or 4×). With `-s 2|3|4` ScaleUP runs the model at its native
+Every model has a native scale (1×, 2× or 4×). The 1× models only clean an image: keep its size with no `-s` on the command line, or the **Model** size in the app. With `-s 2|3|4` ScaleUP runs the model at its native
 scale and then resizes the result (Lanczos3) to the requested factor, so `-s 2` with a 4× model is
 "upscale 4×, then halve". `-w <pixels>` resizes to an exact output width instead and overrides
 `-s`. A resize only happens when the requested size differs from the model's output; the output
@@ -47,8 +55,8 @@ overrides it), so the whole image never has to fit in GPU memory.
 
 Lower it (`-t 256`, `-t 128`) when the run fails with an out-of-memory error, when the GPU is shared
 with other work, or when a large tile makes the UI stutter. Smaller tiles cost a little speed
-(more overlap is recomputed) and nothing in quality, except for RealPLKSR models without layer norm
-(see [OpenModelDB](#openmodeldb)). Values below 32 are rejected. Images smaller
+(more overlap is recomputed) and nothing in quality, except for RealPLKSR models (see
+[OpenModelDB](#openmodeldb)). Values below 32 are rejected. Images smaller
 than one tile are processed whole with reflect padding.
 
 ## TTA
@@ -312,14 +320,13 @@ what should happen and how fast it must be, and suggests five models with the re
 in the model picker under **From OpenModelDB**. A model whose file the catalogue lists without a sha256 is
 installed with a warning that it could not be verified.
 
-**RealPLKSR and tiles.** RealPLKSR models without layer norm (such as `4x-NomosWebPhoto-RealPLKSR`
-and `4x-RealPLKSR-Pretrain-V4`; ScaleUP does not show which kind a model is) normalise over the whole picture they are given, so each tile is normalised on
-its own and the result depends on the tile layout: at the default tile, values differ from a one-tile run by
-under 1 level on average but by up to 79 in places, and faint lines can show where tiles meet. A larger overlap
-does not help. Set the tile size at least as large as the image's longer side (`-t 1024` for an image up to
-1024 px) so the image runs as one tile; that needs more GPU memory, and when the GPU cannot take a tile that
-size ScaleUP shrinks it and the effect comes back, so an image larger than the GPU's largest tile has no
-remedy yet. The same is expected of the model's ONNX conversion, which is tiled the same way.
+**RealPLKSR and tiles.** RealPLKSR models without layer norm (such as `4xNomosWebPhoto_RealPLKSR`) normalise
+over the whole picture they are given, so each tile is normalised on its own. ScaleUP therefore blends the
+overlapping tiles of the RealPLKSR models of the catalogue and of OpenModelDB, which hides the line where tiles
+meet. Blending does not remove differences of tone between tiles, so the result can still differ from a one-tile
+run. `--tile-overlap 0` leaves nothing to blend, and a RealPLKSR ONNX file given by path is not recognised and is
+not blended. A tile size at least as large as the image's longer side (`-t 1024` for an image up to 1024 px)
+runs the image as one tile, if the GPU can take it.
 
 **On the command line** the same is available as `scaleup hub search | info | install | import | remove |
 recommend | refresh`; see `scaleup hub --help` and the [CLI README](../crates/scaleup-cli/README.md).
@@ -348,7 +355,7 @@ known.
 | "sha256 mismatch" or a model that fails to load after a download | delete the file in the models directory (see below) and run the command again; the download restarts and is verified. |
 | Download hangs or fails | check the proxy settings; `SCALEUP_MODELS_DIR` can point at a folder you filled manually from the Releases page. |
 | Output looks blurry | the model ran at its native scale and was downscaled: use a 2× model for 2×, or raise the output size. |
-| Seams or a grid in the output | report it with the image, model and `-t` value; tiles overlap by the model's own amount (16 to 64 px) and should be invisible, except for RealPLKSR models without layer norm (see OpenModelDB). |
+| Seams or a grid in the output | report it with the image, model and `-t` value; tiles overlap by the model's own amount (16 to 64 px) and should be invisible; RealPLKSR models can keep slight differences of tone (see OpenModelDB). |
 | Invented objects, faces or patterns in the new area | use `lama-512` (the default) or a plain fill (`mirror` or `edge`). `migan-512-places2` is only reliable for small one-sided extensions. |
 | App window opens blank or crashes at start on Linux | install `libgtk-3-0` and a Vulkan driver (`mesa-vulkan-drivers`), or run the CLI. |
 
