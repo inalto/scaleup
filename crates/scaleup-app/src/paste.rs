@@ -31,12 +31,24 @@ pub fn write_clipboard_image(
     Ok(path)
 }
 
-/// The clipboard's image saved to the temp folder; `None` when it holds no image.
+/// Where the results of a pasted image go when no output folder is set: `ScaleUP` in the
+/// pictures folder (the home folder without one). Nothing is created here.
+pub fn results_dir() -> PathBuf {
+    dirs::picture_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("ScaleUP")
+}
+
+/// The clipboard's image saved to the temp folder; `None` when it holds no image. The folder its
+/// results go to ([`results_dir`]) is created here, the first time something is pasted.
 pub fn paste_from_clipboard() -> Option<Result<PathBuf, String>> {
     let image = arboard::Clipboard::new().ok()?.get_image().ok()?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
+    // Best effort: a run creates the folder of its output too, and reports why it cannot.
+    let _ = std::fs::create_dir_all(results_dir());
     Some(write_clipboard_image(&image, &std::env::temp_dir(), stamp))
 }
 
@@ -60,6 +72,13 @@ mod tests {
         assert_eq!(img.dimensions(), (2, 1));
         assert_eq!(img.get_pixel(1, 0).0, [0, 255, 0, 128]);
         assert_eq!(mode_from_path(&path), Some(Mode::Single(path)));
+    }
+
+    #[test]
+    fn results_of_a_paste_go_to_a_scaleup_folder_that_lasts() {
+        let dir = results_dir();
+        assert!(dir.ends_with("ScaleUP"), "{}", dir.display());
+        assert_ne!(dir.parent(), Some(std::env::temp_dir().as_path()));
     }
 
     #[test]
