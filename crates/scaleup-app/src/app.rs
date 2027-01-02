@@ -7,14 +7,16 @@ use scaleup_core::Registry;
 
 use crate::paste;
 use crate::state::Mode;
-use crate::state::{AppState, FillChoice, Settings, Status, Step, apply_event, mode_from_path};
+use crate::state::{
+    AppState, FillChoice, Settings, Status, Step, apply_event, eta_text, mode_from_path,
+};
 use crate::step_previews::{ErrorFate, PreviewFate, StepPreviews};
 use crate::ui::about::AboutDialog;
 use crate::ui::compare::{CompareView, StageInput};
 use crate::ui::history::{self, HistoryAction, HistoryStrip};
 use crate::ui::hub_dialog::{HubAction, HubDialog};
 use crate::ui::models_dialog::{DialogAction, ModelsDialog};
-use crate::ui::toast::{Toast, Toasts};
+use crate::ui::toast::{Toast, ToastAction, Toasts};
 use crate::ui::{canvas_view, sidebar, statusbar, theme};
 use crate::worker::{self, UiMsg, Which, WorkerEvent, WorkerHandle};
 
@@ -22,9 +24,90 @@ const SETTINGS_KEY: &str = "settings";
 const SIDEBAR_WIDTH: f32 = 320.0;
 /// Toasts sit this far above the window's bottom edge when no history strip shows.
 const TOAST_GAP: f32 = 52.0;
+/// The window's title while nothing runs.
+const TITLE: &str = "ScaleUP";
+/// Said when an image is opened, pasted or dropped during a run.
+const BUSY_OPEN: &str = "A run is in progress. Stop it (Esc) or wait, then open the image.";
 
 /// A decoded preview and the size of its file.
 type Decoded = (egui::ColorImage, [u32; 2]);
+
+/// What the buttons of the empty image area and the shortcuts open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Open {
+    Image,
+    Folder,
+}
+
+/// Times the part of a run whose progress counts up without starting again: the current phase of
+/// a single image, all the files of a folder.
+#[derive(Default)]
+struct RunClock {
+    /// What is timed, when it was first seen and how far it was then.
+    mark: Option<(String, f64, f32)>,
+    /// The run upscales after it extends: the end of the extension is not the end of the run.
+    extends_first: bool,
+}
+
+/// The settings that are typed in the sidebar. Its fields set them with every key press, so what
+/// Esc goes back to has to be kept.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Numbers {
+    width: u32,
+    quality: u8,
+    sides: [f32; 4],
+    aspect: (u32, u32),
+}
+
+impl Numbers {
+    fn of(s: &Settings) -> Self {
+        Self {
+            width: s.width,
+            quality: s.quality,
+            sides: [s.extend_left, s.extend_top, s.extend_right, s.extend_bottom],
+            aspect: s.extend_aspect,
+        }
+    }
+
+    fn put_back(self, s: &mut Settings) {
+        s.width = self.width;
+        s.quality = self.quality;
+        [s.extend_left, s.extend_top, s.extend_right, s.extend_bottom] = self.sides;
+        s.extend_aspect = self.aspect;
+    }
+}
+
+impl RunClock {
+    /// The time left at `now` (in seconds), once there is enough to go by. `None` when the
+    /// progress does not say when the run ends: for a fill queue, a download, or an extension
+    /// that is upscaled next.
+    fn eta(&mut self, now: f64, st: &AppState) -> Option<String> {
+        let Status::Running {
+            files,
+            percent,
+            phase,
+            ..
+        } = &st.status
+        else {
+            self.mark = None;
+            return None;
+        };
+        let (key, fraction) = if *files > 1 {
+            ("files", st.overall_progress()?)
+        } else {
+            (phase.as_str(), percent / 100.0)
+        };
+        if self.mark.as_ref().is_none_or(|(k, ..)| k != key) {
+            self.mark = Some((key.to_owned(), now, fraction));
+        }
+        let (_, started, from) = self.mark.as_ref()?;
+        let ends_early = *files <= 1 && self.extends_first && phase == "Extending";
+        if st.stopping || st.fill_queue || ends_early || *from >= 1.0 {
+            return None;
+        }
+        eta_text((now - started) as f32, (fraction - from) / (1.0 - from))
+    }
+}
 
 pub struct App {
     pub state: AppState,
@@ -41,6 +124,15 @@ pub struct App {
     previews: StepPreviews<Decoded>,
     /// Why the current step cannot be shown (a file of it is gone), for the empty image area.
     step_error: Option<String>,
+    /// The text field that had the focus when the last frame ended, with the sidebar's numbers as
+    /// they were when it got it. egui takes the focus away before this frame's code runs on Esc,
+    /// so only this tells that the key belongs to the field.
+    editing: Option<(egui::Id, Numbers)>,
+    /// The first empty window has put the focus on its "Open image…" button.
+    focus_given: bool,
+    clock: RunClock,
+    /// The window title as last sent.
+    title: String,
     /// The outputs of the steps the worker was asked to show, for the tests to check.
     #[cfg(test)]
     asked: Vec<PathBuf>,
@@ -76,6 +168,10 @@ impl App {
             strip: HistoryStrip::default(),
             previews: StepPreviews::default(),
             step_error: None,
+            editing: None,
+            focus_given: false,
+            clock: RunClock::default(),
+            title: TITLE.into(),
             #[cfg(test)]
             asked: Vec::new(),
             #[cfg(test)]
@@ -92,9 +188,25 @@ impl App {
         let _ = self.worker.tx.send(msg);
     }
 
-    fn select(&mut self, path: &Path) {
+    /// An error of the window itself: a toast, and a line in the log that stays after it.
+    fn notify_error(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.state.log.push(text.clone());
+        self.toasts.push(Toast::error(text));
+    }
+
+    /// The name of model `id` in the catalogue; the id itself when it is not listed.
+    fn model_name(&self, id: &str) -> String {
+        self.registry
+            .get(id)
+            .map_or_else(|| id.to_owned(), |e| e.name.clone())
+    }
+
+    /// Opens `path` as the image or folder to work on. Says why, and returns false, when it cannot.
+    fn select(&mut self, path: &Path) -> bool {
         if self.state.status.is_running() {
-            return;
+            self.notify_error(BUSY_OPEN);
+            return false;
         }
         match mode_from_path(path) {
             Some(mode) => {
@@ -110,12 +222,65 @@ impl App {
                 }
                 self.state.mode = Some(mode);
                 self.state.status = Status::Idle;
+                true
             }
-            None => self.toasts.push(Toast::error(format!(
-                "{} is not a supported image or folder",
-                path.display()
-            ))),
+            None => {
+                self.notify_error(format!(
+                    "{} is not a supported image or folder",
+                    path.display()
+                ));
+                false
+            }
         }
+    }
+
+    /// Asks for an image or a folder and opens it. During a run it says so instead of asking.
+    fn open(&mut self, what: Open) {
+        if self.state.status.is_running() {
+            self.notify_error(BUSY_OPEN);
+            return;
+        }
+        let picked = match what {
+            Open::Image => sidebar::pick_image(),
+            Open::Folder => rfd::FileDialog::new().pick_folder(),
+        };
+        if let Some(path) = picked {
+            self.select(&path);
+        }
+    }
+
+    /// Opens files dropped on the window: one at a time, so of several the first.
+    fn open_dropped(&mut self, files: &[PathBuf]) {
+        let Some(first) = files.first() else {
+            return;
+        };
+        if self.select(first) && files.len() > 1 {
+            self.toasts.push(Toast::success(format!(
+                "Opened the first of {} files. Drop a folder to process several.",
+                files.len()
+            )));
+        }
+    }
+
+    /// Opens an image that was just pasted and saved to `path`, and says where its results go.
+    fn open_pasted(&mut self, path: &Path) {
+        if !self.select(path) {
+            return;
+        }
+        let results = self.state.settings.output_dir_for(path);
+        if self.state.settings.output_dir.is_none() {
+            // Best effort: a run creates the folder of its output too, and reports why it cannot.
+            let _ = std::fs::create_dir_all(&results);
+        }
+        self.toasts.push(Toast::success(format!(
+            "Pasted image. Results are saved in {}",
+            results.display()
+        )));
+    }
+
+    fn stop(&mut self) {
+        self.state.request_stop();
+        self.send(UiMsg::Stop);
     }
 
     fn start(&mut self) {
@@ -125,7 +290,7 @@ impl App {
     /// The Extend only button: the extension alone, the upscaling settings left as they are.
     fn start_extend(&mut self) {
         if let Some(why) = self.state.settings.extend_blocker(self.state.source_size) {
-            self.toasts.push(Toast::error(why));
+            self.notify_error(why);
             return;
         }
         self.start_with(self.state.settings.extend_only());
@@ -141,10 +306,11 @@ impl App {
         }
         // The sidebar disables Start then; the keyboard shortcut lands here.
         if let Some(why) = settings.start_blocker(self.state.source_size) {
-            self.toasts.push(Toast::error(why));
+            self.notify_error(why);
             return;
         }
         self.begin_run();
+        self.clock.extends_first = settings.extend_enabled && settings.upscales();
         self.send(UiMsg::Start {
             mode,
             settings: Box::new(settings),
@@ -165,7 +331,7 @@ impl App {
             running,
             fills.len(),
         ) {
-            self.toasts.push(Toast::error(why));
+            self.notify_error(why);
             return;
         }
         self.begin_run();
@@ -191,6 +357,7 @@ impl App {
             self.state.history.leave();
         }
         self.step_error = None;
+        self.clock = RunClock::default();
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -214,6 +381,16 @@ impl App {
                 ErrorFate::NotAStep => {}
             }
         }
+        // The state knows a model by its id only; read its name while it is still listed.
+        let model_text = match &ev {
+            WorkerEvent::ModelDownloaded(id) => Some(format!("Downloaded {}", self.model_name(id))),
+            WorkerEvent::HubRemoved(id) => Some(format!("Deleted {}", self.model_name(id))),
+            _ => None,
+        };
+        let end_of_run = matches!(
+            ev,
+            WorkerEvent::AllDone { .. } | WorkerEvent::Stopped { .. }
+        );
         match ev {
             WorkerEvent::Preview {
                 which,
@@ -263,7 +440,14 @@ impl App {
             WorkerEvent::HubCatalogFailed(_) => self.hub_dialog.on_catalog_failed(),
             _ => {}
         }
-        if let Some(toast) = apply_event(&mut self.state, ev) {
+        if let Some(mut toast) = apply_event(&mut self.state, ev) {
+            if let Some(text) = model_text {
+                toast.text = text;
+            }
+            // The state logs every other error; the log must have all that a toast can say.
+            if end_of_run {
+                self.state.log.push(toast.text.clone());
+            }
             self.toasts.push(toast);
         }
     }
@@ -417,36 +601,48 @@ impl App {
             }
             HubAction::Remove(id) => self.send(UiMsg::HubRemove(id)),
             HubAction::Thumbs(id) => self.send(UiMsg::HubThumbs(id)),
-            HubAction::Use(id) => self.state.settings.model_id = id,
+            HubAction::Use(id) => {
+                let name = self.model_name(&id);
+                self.state.settings.model_id = id;
+                while self.hub_dialog.close_top() {}
+                self.toasts
+                    .push(Toast::success(format!("Model set to {name}")));
+            }
         }
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
-        let (open, start, stop, paste) = ctx.input_mut(|i| {
+        let command_shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        let (folder, image, start, paste) = ctx.input_mut(|i| {
             (
+                // Before Cmd+O: `consume_key` ignores a Shift that is held but not asked for.
+                i.consume_key(command_shift, Key::O),
                 i.consume_key(Modifiers::COMMAND, Key::O),
                 i.consume_key(Modifiers::COMMAND, Key::Enter),
-                i.consume_key(Modifiers::NONE, Key::Escape),
                 i.events.iter().any(paste::is_paste_key_release),
             )
         });
-        if open && let Some(p) = sidebar::pick_image() {
-            self.select(&p);
+        if folder {
+            self.open(Open::Folder);
+        } else if image {
+            self.open(Open::Image);
         }
         if start {
             self.start();
         }
-        if stop && self.state.status.is_running() {
-            self.state.request_stop();
-            self.send(UiMsg::Stop);
-        }
-        if paste && !self.state.status.is_running() {
-            match paste::paste_from_clipboard() {
-                Some(Ok(path)) => self.select(&path),
-                Some(Err(e)) => self.toasts.push(Toast::error(e)),
-                // Text or nothing on the clipboard: an ordinary paste, not for us.
-                None => {}
+        self.handle_escape(ctx);
+        // In a text field Cmd+V pastes text.
+        if paste && !ctx.text_edit_focused() {
+            if self.state.status.is_running() {
+                self.notify_error(BUSY_OPEN);
+            } else {
+                match paste::paste_from_clipboard() {
+                    Some(Ok(path)) => self.open_pasted(&path),
+                    Some(Err(e)) => self.notify_error(e),
+                    // Text or nothing on the clipboard: an ordinary paste, not for us.
+                    None => {}
+                }
             }
         }
         if self.history_keys_apply(ctx) {
@@ -475,6 +671,33 @@ impl App {
         }
     }
 
+    /// Esc stops the run, else closes the window in front. An open popup or a text field being
+    /// edited has the key first: egui closes the one and leaves the other, and reads the key from
+    /// the same events, so it must stay there. A number being typed goes back to what it was.
+    fn handle_escape(&mut self, ctx: &egui::Context) {
+        if egui::Popup::is_any_open(ctx) {
+            return;
+        }
+        if let Some((_, before)) = self.editing {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                before.put_back(&mut self.state.settings);
+            }
+            return;
+        }
+        if !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            return;
+        }
+        if self.state.status.is_running() {
+            self.stop();
+        } else if self.hub_dialog.close_top() {
+            // The model browser, or its recommendations, closed.
+        } else if self.about.open {
+            self.about.open = false;
+        } else {
+            self.models_dialog.open = false;
+        }
+    }
+
     /// The history keys work when there is a history, nothing runs, and the keys do not belong to
     /// something else: a text field keeps its own undo, a focused canvas handle its arrows.
     fn history_keys_apply(&self, ctx: &egui::Context) -> bool {
@@ -496,42 +719,95 @@ impl App {
     fn open_folder_of(&mut self, path: &Path) {
         let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
         if let Err(e) = open::that(&dir) {
-            self.toasts
-                .push(Toast::error(format!("Cannot open {}: {e}", dir.display())));
+            self.notify_error(format!("Cannot open {}: {e}", dir.display()));
         }
     }
 }
 
-/// The two lines in the middle of the image area while there is no picture to show.
-fn empty_state(ui: &mut egui::Ui, title: &str, hint: &str) {
-    let width = ui.available_width().min(460.0);
-    ui.vertical_centered(|ui| {
-        ui.set_max_width(width);
-        // Two lines of text, placed a little above the middle.
-        ui.add_space((ui.available_height() * 0.42 - 24.0).max(0.0));
-        ui.label(egui::RichText::new(title).size(18.0));
-        ui.add_space(2.0);
-        ui.weak(hint);
-    });
+/// What the middle of the image area says while there is no picture to show.
+struct EmptyState {
+    title: String,
+    hint: String,
+    /// Nothing is open yet: the buttons that open something show too.
+    buttons: bool,
 }
 
-/// The frame and caption shown while a file is held over the window.
-fn drop_target(ui: &egui::Ui, area: egui::Rect) {
+/// Draws `state`, and returns what its buttons asked for. `enabled` is false during a run or a
+/// download; `focus` puts the keyboard focus on "Open image…".
+fn empty_state(ui: &mut egui::Ui, state: &EmptyState, enabled: bool, focus: bool) -> Option<Open> {
+    const BUTTON: egui::Vec2 = egui::vec2(150.0, 36.0);
+    let width = ui.available_width().min(460.0);
+    let mut open = None;
+    ui.vertical_centered(|ui| {
+        ui.set_max_width(width);
+        // Placed a little above the middle.
+        let half = if state.buttons { 54.0 } else { 24.0 };
+        ui.add_space((ui.available_height() * 0.42 - half).max(0.0));
+        ui.label(egui::RichText::new(&state.title).size(18.0));
+        ui.add_space(2.0);
+        ui.weak(&state.hint);
+        if !state.buttons {
+            return;
+        }
+        ui.add_space(14.0);
+        let gap = ui.spacing().item_spacing.x;
+        let row = egui::vec2(2.0 * BUTTON.x + gap, BUTTON.y);
+        let layout = egui::Layout::left_to_right(egui::Align::Center);
+        ui.allocate_ui_with_layout(row, layout, |ui| {
+            // The accent marks an action that can be taken; a disabled one stays neutral.
+            let image = if enabled {
+                theme::primary_button("Open image…")
+            } else {
+                egui::Button::new(egui::RichText::new("Open image…").size(16.0).strong())
+            };
+            let image = ui.add_enabled(enabled, image.min_size(BUTTON));
+            if focus {
+                image.request_focus();
+            }
+            // The ring of the button itself is the accent, which does not show on the accent.
+            if image.has_focus() {
+                let stroke = egui::Stroke::new(2.0, ui.visuals().selection.stroke.color);
+                let ring = image.rect.expand(3.0);
+                ui.painter()
+                    .rect_stroke(ring, 8.0, stroke, egui::StrokeKind::Inside);
+            }
+            if image.clicked() {
+                open = Some(Open::Image);
+            }
+            let folder = egui::Button::new("Open folder…").min_size(BUTTON);
+            if ui.add_enabled(enabled, folder).clicked() {
+                open = Some(Open::Folder);
+            }
+        });
+    });
+    open
+}
+
+/// The frame and caption shown while a file is held over the window; grey when it cannot be
+/// dropped now.
+fn drop_target(ui: &egui::Ui, area: egui::Rect, busy: bool) {
+    let (fill, text) = if busy {
+        (
+            egui::Color32::from_gray(80),
+            "Busy: wait for the run to finish",
+        )
+    } else {
+        (theme::ACCENT, "Drop to open")
+    };
     let painter = ui.painter_at(area);
     let frame = area.shrink(8.0);
-    painter.rect_filled(frame, 8.0, theme::ACCENT.gamma_multiply(0.25));
+    painter.rect_filled(frame, 8.0, fill.gamma_multiply(0.25));
     painter.rect_stroke(
         frame,
         8.0,
-        egui::Stroke::new(2.0, theme::ACCENT),
+        egui::Stroke::new(2.0, fill),
         egui::StrokeKind::Inside,
     );
     let pos = frame.center();
     let font = egui::FontId::proportional(18.0);
-    let text = "Drop to open";
     let galley = painter.layout_no_wrap(text.into(), font, egui::Color32::WHITE);
     let rect = egui::Rect::from_center_size(pos, galley.size()).expand2(egui::vec2(14.0, 8.0));
-    painter.rect_filled(rect, 6.0, theme::ACCENT);
+    painter.rect_filled(rect, 6.0, fill);
     painter.galley(
         rect.shrink2(egui::vec2(14.0, 8.0)).min,
         galley,
@@ -541,33 +817,74 @@ fn drop_target(ui: &egui::Ui, area: egui::Rect) {
 
 impl App {
     /// What the empty image area says: the state, then what to do about it.
-    fn empty_text(&self, ctx: &egui::Context) -> (String, String) {
-        let key =
-            |k| ctx.format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, k));
+    fn empty_text(&self, ctx: &egui::Context) -> EmptyState {
+        let state = |title: &str, hint: String| EmptyState {
+            title: title.into(),
+            hint,
+            buttons: false,
+        };
         if let Some(why) = &self.step_error {
-            return (
-                "This step cannot be shown".into(),
+            return state(
+                "This step cannot be shown",
                 format!("{why}.\nThe step stays in the history: go to another step, or remove it."),
             );
         }
-        match &self.state.mode {
-            Some(Mode::Batch(p)) => (
-                "Folder selected".into(),
-                format!("{}\nEvery image in it will be processed.", p.display()),
-            ),
-            Some(Mode::Single(_)) if matches!(self.state.status, Status::Error(_)) => (
-                "This image could not be opened".into(),
-                "Choose another image, or see the status line below for the reason.".into(),
-            ),
-            Some(Mode::Single(_)) => ("Loading preview…".into(), String::new()),
-            None => (
-                "Drop an image or a folder here".into(),
-                format!(
-                    "or choose one with Select Image ({}), or paste an image ({})",
-                    key(egui::Key::O),
-                    key(egui::Key::V)
-                ),
-            ),
+        match (&self.state.mode, &self.state.status) {
+            (Some(Mode::Batch(p)), _) => {
+                // Each result goes where an image lying in the folder has its own.
+                let results = self.state.settings.output_dir_for(&p.join("image"));
+                state(
+                    "Folder open",
+                    format!(
+                        "{}\nEvery image in it will be processed. Results go to {}.",
+                        p.display(),
+                        results.display()
+                    ),
+                )
+            }
+            // The size is known once the image was read: then it is the run that failed.
+            (Some(Mode::Single(_)), Status::Error(why)) if self.state.source_size.is_some() => {
+                state("The run failed", why.clone())
+            }
+            (Some(Mode::Single(_)), Status::Error(why)) => {
+                state("This image could not be opened", why.clone())
+            }
+            (Some(Mode::Single(_)), _) => state("Loading preview…", String::new()),
+            (None, _) => {
+                let paste = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::V);
+                EmptyState {
+                    buttons: true,
+                    ..state(
+                        "Drop an image or a folder here",
+                        format!("or paste an image with {}", ctx.format_shortcut(&paste)),
+                    )
+                }
+            }
+        }
+    }
+
+    /// Remembers at the end of a frame which text field has the focus, for the next one's Esc.
+    fn note_editing(&mut self, ctx: &egui::Context) {
+        let field = ctx
+            .text_edit_focused()
+            .then(|| ctx.memory(|m| m.focused()))
+            .flatten();
+        let numbers = Numbers::of(&self.state.settings);
+        self.editing = field.map(|id| match self.editing {
+            Some((same, before)) if same == id => (id, before),
+            _ => (id, numbers),
+        });
+    }
+
+    /// Keeps the window title on the progress of the run, for the taskbar.
+    fn update_title(&mut self, ctx: &egui::Context) {
+        let title = match self.state.overall_progress() {
+            Some(f) if self.state.status.is_running() => format!("{:.0}% - {TITLE}", f * 100.0),
+            _ => TITLE.to_owned(),
+        };
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
         }
     }
 
@@ -577,15 +894,17 @@ impl App {
         self.drain_events(&ctx);
         self.handle_shortcuts(&ctx);
 
-        let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
-        if let Some(path) = dropped {
-            self.select(&path);
-        }
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            let files = i.raw.dropped_files.iter();
+            files.map(|f| f.path().to_path_buf()).collect()
+        });
+        self.open_dropped(&dropped);
         if self.state.status.is_running() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
         let busy_now = self.state.status.is_running();
+        let eta = self.clock.eta(ctx.input(|i| i.time), &self.state);
         let mut open_folder = false;
         // A result that is the step on screen has its own button in the history strip.
         let show_folder = match &self.state.status {
@@ -605,7 +924,7 @@ impl App {
                 &mut self.log_open,
                 &mut self.about.open,
                 show_folder,
-                None,
+                eta.as_deref(),
             );
             ui.add_space(4.0);
         });
@@ -616,7 +935,8 @@ impl App {
         if self.log_open {
             egui::Panel::bottom("log")
                 .resizable(true)
-                .default_size(140.0)
+                .default_size(110.0)
+                .max_size(ui.available_height() * 0.35)
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .stick_to_bottom(true)
@@ -659,8 +979,7 @@ impl App {
             self.start_fills(fills);
         }
         if side.stop {
-            self.state.request_stop();
-            self.send(UiMsg::Stop);
+            self.stop();
         }
 
         // The history strip: under the image area, right of the sidebar, once there is a step.
@@ -678,13 +997,20 @@ impl App {
             }
         }
 
+        let mut open = None;
         let stage = egui::Frame::central_panel(ui.style()).fill(theme::stage_fill(ui.visuals()));
         egui::CentralPanel::default().frame(stage).show(ui, |ui| {
             let area = ui.max_rect();
             if self.compare.is_empty() {
-                let (title, hint) = self.empty_text(&ctx);
-                empty_state(ui, &title, &hint);
+                let empty = self.empty_text(&ctx);
+                let running = self.state.status.is_running();
+                let focus = empty.buttons && !running && !self.focus_given;
+                open = empty_state(ui, &empty, !running, focus);
             } else {
+                // The same words and the same number as in the status bar.
+                let phase = self.state.status_line();
+                let progress = (self.state.status.is_running())
+                    .then(|| (self.state.overall_progress().unwrap_or(0.0), phase.as_str()));
                 let single = matches!(self.state.mode, Some(Mode::Single(_)));
                 let changed = self.compare.show(
                     ui,
@@ -700,7 +1026,7 @@ impl App {
                             .shown()
                             .and_then(|at| self.state.history.steps().get(at))
                             .map(|step| &step.settings),
-                        progress: None,
+                        progress,
                     },
                 );
                 // The sidebar was drawn before the image area: draw the frame again, so its fields
@@ -715,10 +1041,15 @@ impl App {
                 }
             }
             // A file held over the window: say that letting go opens it.
-            if !busy_now && ctx.input(|i| !i.raw.hovered_files.is_empty()) {
-                drop_target(ui, area);
+            if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+                drop_target(ui, area, busy_now);
             }
         });
+        // Only the window as it first opens takes the focus; later it stays where the user put it.
+        self.focus_given = true;
+        if let Some(what) = open {
+            self.open(what);
+        }
 
         self.about.show(&ctx);
         let busy = self.state.status.is_running();
@@ -729,9 +1060,10 @@ impl App {
             }
             Some(DialogAction::RemoveHub(id)) => self.send(UiMsg::HubRemove(id)),
             Some(DialogAction::Delete(id)) => {
-                if let Err(e) = self.registry.delete_local(&id) {
-                    self.toasts
-                        .push(Toast::error(format!("Cannot delete {id}: {e}")));
+                let name = self.model_name(&id);
+                match self.registry.delete_local(&id) {
+                    Ok(()) => self.toasts.push(Toast::success(format!("Deleted {name}"))),
+                    Err(e) => self.notify_error(format!("Cannot delete {name}: {e}")),
                 }
             }
             None => {}
@@ -743,7 +1075,11 @@ impl App {
             self.hub_action(action);
         }
 
-        self.toasts.show(&ctx, toast_gap);
+        if let Some(ToastAction::OpenLog) = self.toasts.show(&ctx, toast_gap) {
+            self.log_open = true;
+        }
+        self.update_title(&ctx);
+        self.note_editing(&ctx);
     }
 }
 
@@ -790,6 +1126,10 @@ mod tests {
             strip: HistoryStrip::default(),
             previews: StepPreviews::default(),
             step_error: None,
+            editing: None,
+            focus_given: false,
+            clock: RunClock::default(),
+            title: TITLE.into(),
             asked: Vec::new(),
             discards: 0,
         }
@@ -1974,6 +2314,350 @@ mod tests {
         );
     }
 
+    /// A window of 1200×1000 on `app`, stepped once.
+    fn shell(app: App) -> egui_kittest::Harness<'static, App> {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size([1200.0, 1000.0])
+            .build_ui_state(|ui, app: &mut App| app.frame(ui), app);
+        harness.step();
+        harness
+    }
+
+    fn running(percent: f32, phase: &str) -> Status {
+        Status::Running {
+            file: 0,
+            files: 1,
+            percent,
+            phase: phase.into(),
+        }
+    }
+
+    fn press(harness: &mut egui_kittest::Harness<'_, App>, key: egui::Key) {
+        harness.key_press(key);
+        harness.step();
+        harness.step();
+    }
+
+    #[test]
+    fn esc_closes_an_open_list_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        for run in [false, true] {
+            let mut harness = shell(app(dir.path()));
+            harness.state_mut().about.open = true;
+            click(&mut harness, "Format");
+            assert!(egui::Popup::is_any_open(&harness.ctx));
+            if run {
+                // A run that starts under the open list: the first Esc is still the list's.
+                harness.state_mut().state.status = running(10.0, "Upscaling");
+            }
+            press(&mut harness, egui::Key::Escape);
+            assert!(!egui::Popup::is_any_open(&harness.ctx));
+            assert!(!harness.state().state.stopping);
+            assert!(harness.state().about.open);
+            assert_eq!(harness.state().state.status.is_running(), run);
+        }
+    }
+
+    #[test]
+    fn esc_in_a_number_field_takes_the_edit_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            extend_enabled: true,
+            extend_linked: false,
+            extend_right: 8.0,
+            ..Settings::default()
+        };
+        let mut harness = shell(app_with(dir.path(), settings));
+        harness.state_mut().about.open = true;
+        let right = |h: &egui_kittest::Harness<'_, App>| h.state().state.settings.extend_right;
+        // Enter keeps what was typed, so the field takes text here; Esc does not.
+        for (key, typed, want) in [
+            (egui::Key::Enter, "77", 77.0),
+            (egui::Key::Escape, "55", 77.0),
+        ] {
+            click(&mut harness, "Right");
+            assert!(harness.ctx.text_edit_focused());
+            harness.event(egui::Event::Text(typed.into()));
+            harness.step();
+            press(&mut harness, key);
+            assert!(!harness.ctx.text_edit_focused());
+            assert_eq!(right(&harness), want);
+        }
+        // The field had that Esc; the next one closes the window.
+        assert!(harness.state().about.open);
+        press(&mut harness, egui::Key::Escape);
+        assert!(!harness.state().about.open);
+    }
+
+    #[test]
+    fn esc_stops_the_run_before_it_closes_a_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = shell(app(dir.path()));
+        harness.state_mut().about.open = true;
+        harness.state_mut().models_dialog.open = true;
+        harness.state_mut().state.status = running(10.0, "Upscaling");
+        press(&mut harness, egui::Key::Escape);
+        assert!(harness.state().state.stopping);
+        assert!(harness.state().about.open);
+        // Nothing runs any more: one window per press.
+        harness.state_mut().state.status = Status::Idle;
+        harness.state_mut().state.stopping = false;
+        press(&mut harness, egui::Key::Escape);
+        assert!(!harness.state().about.open && harness.state().models_dialog.open);
+        press(&mut harness, egui::Key::Escape);
+        assert!(!harness.state().models_dialog.open);
+        assert!(!harness.state().state.stopping);
+    }
+
+    #[test]
+    fn opening_during_a_run_says_why_it_cannot() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("a.png");
+        png(&photo, [4, 4], [0, 0, 0]);
+        let mut harness = shell(app(dir.path()));
+        harness.state_mut().state.status = running(10.0, "Upscaling");
+        harness.state_mut().select(&photo);
+        assert_eq!(harness.state().state.mode, None);
+        assert_eq!(harness.state().toasts.texts(), [BUSY_OPEN]);
+        assert_eq!(harness.state().state.log, [BUSY_OPEN]);
+        // The shortcuts say the same and open no file dialog, which would hang here.
+        let command = egui::Modifiers::COMMAND;
+        for (i, modifiers) in [command, command | egui::Modifiers::SHIFT]
+            .into_iter()
+            .enumerate()
+        {
+            harness.key_press_modifiers(modifiers, egui::Key::O);
+            harness.step();
+            assert_eq!(harness.state().state.log.len(), i + 2);
+        }
+        assert_eq!(harness.state().toasts.texts(), [BUSY_OPEN]);
+        assert_eq!(harness.state().state.mode, None);
+    }
+
+    #[derive(Debug)]
+    struct Dropped(PathBuf);
+
+    impl egui::DroppedFile for Dropped {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|e| e.to_string())
+        }
+    }
+
+    #[test]
+    fn of_several_dropped_files_the_first_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = shell(app(dir.path()));
+        let drop = |h: &mut egui_kittest::Harness<'_, App>, names: &[&str]| {
+            for name in names {
+                let path = dir.path().join(name);
+                png(&path, [4, 4], [0, 0, 0]);
+                let file = std::sync::Arc::new(Dropped(path));
+                h.input_mut().dropped_files.push(file);
+            }
+            h.step();
+        };
+        drop(&mut harness, &["a.png"]);
+        assert!(harness.state().toasts.texts().is_empty());
+        drop(&mut harness, &["b.png", "c.png"]);
+        let b = Mode::Single(dir.path().join("b.png"));
+        assert_eq!(harness.state().state.mode, Some(b));
+        assert_eq!(
+            harness.state().toasts.texts(),
+            ["Opened the first of 2 files. Drop a folder to process several."]
+        );
+    }
+
+    #[test]
+    fn a_pasted_image_opens_and_says_where_its_results_go() {
+        let dir = tempfile::tempdir().unwrap();
+        // With a folder of its own, so the test makes none in the user's pictures.
+        let settings = Settings {
+            output_dir: Some(dir.path().join("out")),
+            ..Settings::default()
+        };
+        let mut harness = shell(app_with(dir.path(), settings));
+        let pasted = dir.path().join("scaleup-paste-1.png");
+        png(&pasted, [4, 4], [0, 0, 0]);
+        harness.state_mut().open_pasted(&pasted);
+        assert_eq!(harness.state().state.mode, Some(Mode::Single(pasted)));
+        let want = format!(
+            "Pasted image. Results are saved in {}",
+            dir.path().join("out").display()
+        );
+        assert_eq!(harness.state().toasts.texts(), [want]);
+    }
+
+    #[test]
+    fn the_empty_window_offers_to_open_something() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = shell(app(dir.path()));
+        harness.step();
+        harness.check_accessibility();
+        for label in ["Open image…", "Open folder…"] {
+            // In the sidebar and in the image area.
+            assert_eq!(harness.get_all_by_label(label).count(), 2, "{label}");
+        }
+        let focused = harness
+            .get_all_by_label("Open image…")
+            .filter(|n| n.is_focused())
+            .count();
+        assert_eq!(focused, 1);
+        // During a download both wait.
+        harness.state_mut().state.status = Status::Downloading { done: 0, total: 0 };
+        harness.step();
+        assert!(
+            harness
+                .get_all_by_label("Open image…")
+                .all(|n| n.accesskit_node().is_disabled())
+        );
+        // A folder: no buttons in the image area, and where the results go.
+        harness.state_mut().state.status = Status::Idle;
+        harness.state_mut().state.mode = Some(Mode::Batch(dir.path().to_path_buf()));
+        harness.step();
+        harness.get_by_label("Folder open");
+        assert_eq!(harness.get_all_by_label("Open image…").count(), 1);
+        let hint = harness.state().empty_text(&harness.ctx).hint;
+        let to = format!("Results go to {}.", dir.path().display());
+        assert!(hint.ends_with(&to), "{hint}");
+        // An image that cannot be read: the reason itself.
+        harness.state_mut().state.mode = Some(Mode::Single("a.png".into()));
+        harness.state_mut().state.status = Status::Error("unexpected end of file".into());
+        let text = harness.state().empty_text(&harness.ctx);
+        assert_eq!(text.title, "This image could not be opened");
+        assert_eq!(text.hint, "unexpected end of file");
+        harness.state_mut().state.source_size = Some([4, 4]);
+        let text = harness.state().empty_text(&harness.ctx);
+        assert_eq!(text.title, "The run failed");
+    }
+
+    #[test]
+    fn use_this_model_sets_it_and_closes_the_browser() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = shell(app(dir.path()));
+        let app = harness.state_mut();
+        let entry = app.registry.upscalers().last().unwrap().clone();
+        assert_ne!(app.state.settings.model_id, entry.id);
+        app.hub_dialog.open = true;
+        app.hub_action(HubAction::Use(entry.id.clone()));
+        assert_eq!(app.state.settings.model_id, entry.id);
+        assert!(!app.hub_dialog.open);
+        assert_eq!(app.toasts.texts(), [format!("Model set to {}", entry.name)]);
+    }
+
+    #[test]
+    fn model_toasts_say_the_name_not_the_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = shell(app(dir.path()));
+        let ctx = harness.ctx.clone();
+        let app = harness.state_mut();
+        app.handle_event(&ctx, WorkerEvent::ModelDownloaded("lama-512".into()));
+        app.handle_event(&ctx, WorkerEvent::HubRemoved("lama-512".into()));
+        app.handle_event(&ctx, WorkerEvent::HubRemoved("gone".into()));
+        assert_eq!(
+            app.toasts.texts(),
+            [
+                "Downloaded LaMa (512)",
+                "Deleted LaMa (512)",
+                "Deleted gone"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_batch_result_keeps_its_folder_button_and_a_shown_step_has_one_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let steps = three_steps(dir.path());
+        let mut harness = history_harness(dir.path(), Settings::default(), &steps, 1);
+        for (path, buttons) in [
+            (steps[1].output.clone(), 1),
+            (dir.path().join("batch.png"), 2),
+        ] {
+            harness.state_mut().state.status = Status::Done(path);
+            harness.step();
+            let found = harness.get_all_by_label("Show in folder").count();
+            assert_eq!(found, buttons);
+        }
+    }
+
+    fn titles(harness: &egui_kittest::Harness<'_, App>) -> Vec<String> {
+        let viewports = harness.output().viewport_output.values();
+        viewports
+            .flat_map(|v| &v.commands)
+            .filter_map(|c| match c {
+                egui::ViewportCommand::Title(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_title_follows_the_run_and_is_sent_when_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = shell(app(dir.path()));
+        assert!(titles(&harness).is_empty());
+        for (status, sent) in [
+            (running(41.8, "Upscaling"), vec!["42% - ScaleUP"]),
+            (running(42.1, "Upscaling"), vec![]),
+            (running(43.0, "Upscaling"), vec!["43% - ScaleUP"]),
+            (Status::Idle, vec!["ScaleUP"]),
+            (Status::Idle, vec![]),
+        ] {
+            harness.state_mut().state.status = status;
+            harness.step();
+            assert_eq!(titles(&harness), sent);
+        }
+    }
+
+    #[test]
+    fn the_time_left_counts_from_the_start_of_the_phase() {
+        let state = |percent, phase: &str| AppState {
+            status: running(percent, phase),
+            ..AppState::default()
+        };
+        let mut clock = RunClock::default();
+        assert_eq!(clock.eta(100.0, &state(0.0, "Loading model")), None);
+        // A minute of loading does not count for the upscaling.
+        assert_eq!(clock.eta(160.0, &state(0.0, "Upscaling")), None);
+        let eta = clock.eta(170.0, &state(50.0, "Upscaling"));
+        assert_eq!(eta.as_deref(), Some("about 10 s left"));
+        // First seen at 50%: only what was done since tells the speed.
+        let mut late = RunClock::default();
+        assert_eq!(late.eta(0.0, &state(50.0, "Upscaling")), None);
+        let eta = late.eta(10.0, &state(75.0, "Upscaling"));
+        assert_eq!(eta.as_deref(), Some("about 10 s left"));
+        // Saving starts at 100%: nothing to measure.
+        assert_eq!(late.eta(20.0, &state(100.0, "Saving")), None);
+        assert_eq!(late.eta(30.0, &state(100.0, "Saving")), None);
+        // An extension that is upscaled next is not the end of the run.
+        for extends_first in [false, true] {
+            let mut clock = RunClock {
+                extends_first,
+                ..RunClock::default()
+            };
+            clock.eta(0.0, &state(0.0, "Extending"));
+            let eta = clock.eta(10.0, &state(50.0, "Extending"));
+            assert_eq!(eta.is_none(), extends_first);
+        }
+        // A folder is timed as a whole, over the phases of its files.
+        let folder = |file, percent, phase: &str| AppState {
+            status: Status::Running {
+                file,
+                files: 4,
+                percent,
+                phase: phase.into(),
+            },
+            ..AppState::default()
+        };
+        let mut clock = RunClock::default();
+        clock.eta(0.0, &folder(0, 0.0, "Loading image"));
+        let eta = clock.eta(20.0, &folder(2, 0.0, "Upscaling"));
+        assert_eq!(eta.as_deref(), Some("about 20 s left"));
+    }
+
     /// `n` steps made from the fixture photo, written to `dir`: upscales, extensions and a grey
     /// version in turn, so the thumbnails differ in shape and tone.
     fn photo_steps(dir: &Path, n: usize) -> Vec<Step> {
@@ -2209,6 +2893,22 @@ mod tests {
             render(new(), big, theme, &format!("about-{t}"), |a, c| {
                 with_images(a, c, false);
                 a.about.open = true;
+            });
+            render_then(
+                new(),
+                [900.0, 600.0],
+                theme,
+                &format!("about-keys-small-{t}"),
+                |a, _| a.about.open = true,
+                |h| h.get_by_label("Keyboard shortcuts").click(),
+            );
+            render(new(), big, theme, &format!("toasts-{t}"), |a, _| {
+                for n in 1..=5 {
+                    a.notify_error(format!(
+                        "photo {n}.jpg: the image is larger than this device can take in one piece"
+                    ));
+                }
+                a.toasts.push(Toast::success("Saved 2 images"));
             });
             render(new(), big, theme, &format!("models-{t}"), |a, c| {
                 with_images(a, c, false);

@@ -32,7 +32,7 @@ pub fn write_clipboard_image(
 }
 
 /// Where the results of a pasted image go when no output folder is set: `ScaleUP` in the
-/// pictures folder (the home folder without one). Nothing is created here.
+/// pictures folder (the home folder without one). The app creates it when an image is pasted.
 pub fn results_dir() -> PathBuf {
     dirs::picture_dir()
         .or_else(dirs::home_dir)
@@ -40,15 +40,12 @@ pub fn results_dir() -> PathBuf {
         .join("ScaleUP")
 }
 
-/// The clipboard's image saved to the temp folder; `None` when it holds no image. The folder its
-/// results go to ([`results_dir`]) is created here, the first time something is pasted.
+/// The clipboard's image saved to the temp folder; `None` when it holds no image.
 pub fn paste_from_clipboard() -> Option<Result<PathBuf, String>> {
     let image = arboard::Clipboard::new().ok()?.get_image().ok()?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    // Best effort: a run creates the folder of its output too, and reports why it cannot.
-    let _ = std::fs::create_dir_all(results_dir());
     Some(write_clipboard_image(&image, &std::env::temp_dir(), stamp))
 }
 
