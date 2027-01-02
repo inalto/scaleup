@@ -36,14 +36,23 @@ macro_rules! licenses {
 }
 
 licenses!(
+    "1xDeJPG_realplksr_otf",
+    "1xDeNoise_realplksr_otf",
+    "2xNomosUni_span_multijpg_ldl",
+    "2x_Text2HD_RealPLKSR",
     "4x-UltraSharp",
+    "4x-UltraSharpV2_Lite",
+    "4xNomos2_hq_mosr",
     "4xNomosUni_span_multijpg",
+    "4xNomosWebPhoto_RealPLKSR",
+    "4xNomosWebPhoto_esrgan",
     "4xRealWebPhoto_v4_dat2",
     "4x_foolhardy_Remacri",
     "lama-512",
     "lama-manga",
     "migan-512-places2",
     "realesr-animevideov3",
+    "realesr-general-wdn-x4v3",
     "realesr-general-x4v3",
     "realesrgan-x2plus",
     "realesrgan-x4plus-anime",
@@ -87,8 +96,6 @@ pub fn run_models(cmd: &ModelsCmd, cancel: &CancelToken) -> Result<i32, ScaleUpE
                 KindFilter::All => reg.entries().iter().collect(),
             };
             let with_kind = *kind == KindFilter::All;
-            // Only inpainting models have a "good for" line so far.
-            let with_good_for = *kind != KindFilter::Upscale;
             let rows = entries
                 .into_iter()
                 .map(|e| {
@@ -102,9 +109,7 @@ pub fn run_models(cmd: &ModelsCmd, cancel: &CancelToken) -> Result<i32, ScaleUpE
                     if with_kind {
                         row.push(format!("{:?}", e.kind).to_lowercase());
                     }
-                    if with_good_for {
-                        row.push(e.good_for.clone());
-                    }
+                    row.push(e.good_for.clone());
                     row
                 })
                 .collect();
@@ -112,9 +117,7 @@ pub fn run_models(cmd: &ModelsCmd, cancel: &CancelToken) -> Result<i32, ScaleUpE
             if with_kind {
                 head.push("KIND");
             }
-            if with_good_for {
-                head.push("GOOD FOR");
-            }
+            head.push("GOOD FOR");
             print_table(&head, rows);
         }
         ModelsCmd::Info { id } => {

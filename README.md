@@ -1,13 +1,14 @@
 # ScaleUP
 
 ScaleUP is an AI image upscaler written in Rust: a command line (`scaleup`) and a desktop app
-(`scaleup-app`) that run Real-ESRGAN-family super-resolution models on the GPU through ONNX Runtime
+(`scaleup-app`) that run super-resolution models (Real-ESRGAN, Nomos, RealPLKSR and others) on the GPU through ONNX Runtime
 (CUDA, DirectML, CoreML) or through a pure-Rust `wgpu` backend (Vulkan, Metal, DX12) that executes
 ncnn `.param`/`.bin` models and PyTorch `.pth`/`.safetensors` weights directly, with a CPU fallback.
 It can browse and install the models of [OpenModelDB](https://openmodeldb.info). It can also add canvas
 around an image, filling the new area with an inpainting network or a plain fill (see the
 [user guide](docs/USER_GUIDE.md#extending-the-canvas)). The desktop app can also drag the picture's border to
-add canvas, try several fills on one extension and walk back through the session's results. It is a rebuild
+add canvas, try several fills on one extension and walk back through the session's results. It also has 1× clean-up
+models for noise and JPEG artefacts, output sharpening, and output at an exact width or height. It is a rebuild
 inspired by
 [Upscayl](https://github.com/upscayl/upscayl): the command line accepts the same flags as
 `upscayl-bin`, so existing scripts keep working. Licensed under the AGPL-3.0-or-later.
@@ -32,6 +33,8 @@ carry the ONNX Runtime provider libraries (ONNX Runtime itself is linked statica
 | Windows x64 | `scaleup-<version>-x86_64-pc-windows-msvc.zip` | `scaleup-<version>-x86_64-pc-windows-msvc.msi` |
 | Linux x64 | `scaleup-<version>-x86_64-unknown-linux-gnu.tar.gz` | `scaleup_<version>-1_amd64.deb` |
 | macOS Apple Silicon | `scaleup-<version>-aarch64-apple-darwin.tar.gz` | `scaleup-<version>-macos.dmg` |
+
+Release builds for macOS are signed and notarized when the release is built with the project's signing certificate.
 
 Intel Macs are not covered by the release builds yet: the `ort` crate ships no prebuilt ONNX
 Runtime for `x86_64-apple-darwin`, so that target needs ONNX Runtime built from source.
@@ -86,6 +89,18 @@ id, so check the license before using their output.
 | `4xNomosUni_span_multijpg` | 4× | CC-BY-4.0 | yes |
 | `4x-UltraSharp` | 4× | CC-BY-NC-SA-4.0 | no |
 | `4x_foolhardy_Remacri` | 4× | CC-BY-NC-SA-4.0 | no |
+| `4xNomosWebPhoto_esrgan` | 4× | CC-BY-4.0 | yes |
+| `4x-UltraSharpV2_Lite` | 4× | CC-BY-NC-SA-4.0 | no |
+| `realesr-general-wdn-x4v3` (fast) | 4× | BSD-3-Clause | yes |
+| `2xNomosUni_span_multijpg_ldl` (fast) | 2× | CC-BY-4.0 | yes |
+| `4xNomos2_hq_mosr` | 4× | CC-BY-4.0 | yes |
+| `4xNomosWebPhoto_RealPLKSR` | 4× | CC-BY-4.0 | yes |
+| `2x_Text2HD_RealPLKSR` | 2× | CC-BY-SA-4.0 | yes |
+| `1xDeNoise_realplksr_otf` | 1× | CC-BY-4.0 | yes |
+| `1xDeJPG_realplksr_otf` | 1× | CC-BY-4.0 | yes |
+
+The 1× models keep the size of the image: they remove noise or JPEG artefacts, and are run before an upscaling model.
+See [the user guide](docs/USER_GUIDE.md#model-catalogue) for every model and how to use the clean-up models.
 
 Your own `.onnx` files work with `-n path/to/model.onnx`; folders of ncnn `.param`/`.bin` pairs
 (for example an existing Upscayl models folder) are added with `scaleup models import <dir>`.
@@ -119,7 +134,7 @@ whether it runs on this machine, download it and check its sha256. See the
 
 ## Build from source
 
-Rust 1.95 or newer (required by egui 0.37). On Linux install the GTK and xdo development packages first:
+Rust 1.95 or newer (required by egui 0.38). On Linux install the GTK and xdo development packages first:
 
 ```bash
 sudo apt-get install libgtk-3-dev libxdo-dev

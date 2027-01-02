@@ -122,7 +122,7 @@ pub trait Backend: Send + Sync {
 
 pub trait Model: Send + Sync {
     fn scale(&self) -> u32;
-    /// Input sides must be a multiple of this; tiles are reflect-padded up to it. Default 4.
+    /// Input sides must be a multiple of this; the image is reflect-padded up to it. Default 4.
     fn input_multiple(&self) -> u32 {
         4
     }
@@ -134,6 +134,13 @@ pub trait Model: Send + Sync {
     /// input pixels. A network that does not say gets the most any measured network needed.
     fn preferred_overlap(&self) -> u32 {
         64
+    }
+    /// Whether the value of a pixel depends on the whole tile, not only on what surrounds it (a
+    /// network that normalises over its whole input), so that neighbouring tiles disagree however
+    /// large the overlap. Such tiles are blended into each other instead of cut at a line, see
+    /// [`crate::tiling::run_tiled_into`].
+    fn blends(&self) -> bool {
+        false
     }
     /// Output dimensions are input dimensions × [`Model::scale`].
     fn run(&self, tile: &Image32) -> Result<Image32>;
@@ -156,6 +163,8 @@ pub trait Inpainter: Send + Sync {
 
 pub mod ort;
 mod ort_inpaint;
+#[cfg(test)]
+pub(crate) mod test_onnx;
 
 pub use self::ort::OrtBackend;
 

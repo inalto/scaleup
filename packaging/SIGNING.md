@@ -1,8 +1,9 @@
-# Code signing and notarisation (follow-up)
+# Code signing and notarization
 
-The release workflow ships unsigned binaries. Windows SmartScreen and macOS Gatekeeper therefore
-warn on first launch (macOS: right-click → Open, or `xattr -d com.apple.quarantine`). This page
-lists what signing would take; none of it is implemented.
+The release workflow signs the macOS files with a Developer ID certificate and notarizes them when the
+Apple secrets are set; without them it falls back to an ad-hoc signature and says so. Windows and
+Linux files are not signed, so Windows SmartScreen warns on first launch: those sections list what
+signing would take.
 
 ## Windows (Authenticode)
 
@@ -24,38 +25,108 @@ lists what signing would take; none of it is implemented.
    `AZURE_CLIENT_SECRET` and the signing account/profile names for Trusted Signing; or the token
    vendor's user, password and TOTP secret for eSigner/KeyLocker). Never store a `.pfx` in the repo.
 
-## macOS (Developer ID + notarisation)
+## macOS (Developer ID + notarization): implemented
 
-1. Join the Apple Developer Program and create a **Developer ID Application** certificate. Export it
-   as a `.p12` and store it base64-encoded in a secret.
-2. In `bundle_macos.sh`, replace the ad-hoc `codesign --sign -` with a hardened-runtime signature,
-   and sign the CLI inside the archive as well:
+The `macOS bundle` job of `.github/workflows/release.yml` does the work with three scripts:
+`packaging/macos_signing_setup.sh` (temporary keychain and API key), `packaging/bundle_macos.sh`
+(bundle, sign, notarize, package) and `packaging/verify_macos.sh` (checks). The `build` job, which runs
+third-party code, never sees an Apple secret.
 
-   ```bash
-   codesign --force --deep --options runtime --timestamp \
-     --sign "Developer ID Application: <name> (<TEAMID>)" dist/ScaleUP.app
-   codesign --force --options runtime --timestamp --sign "Developer ID Application: ..." \
-     dist/scaleup-<version>-aarch64-apple-darwin/scaleup
-   ```
+### The six secrets
 
-   The app needs an entitlements file only if it ever loads unsigned plug-ins; ONNX Runtime
-   provider dylibs must be signed with the same identity (`--deep` covers the ones in
-   `Contents/MacOS`).
-3. Notarise the dmg and staple the ticket:
+Repository secrets (Settings > Secrets and variables > Actions), with the same names as in the
+owner's other project. One certificate and one API key serve every app of the same Apple team.
 
-   ```bash
-   xcrun notarytool submit dist/scaleup-<version>-macos.dmg \
-     --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
-   xcrun stapler staple dist/scaleup-<version>-macos.dmg
-   xcrun stapler validate dist/scaleup-<version>-macos.dmg
-   ```
+| Secret | Content |
+|---|---|
+| `APPLE_CERTIFICATE` | the **Developer ID Application** certificate with its private key, as a base64-encoded `.p12` |
+| `APPLE_CERTIFICATE_PASSWORD` | the password chosen when exporting the `.p12` (must not be empty) |
+| `APPLE_SIGNING_IDENTITY` | `Developer ID Application: <name> (<TEAMID>)`, or the SHA-1 of the certificate |
+| `APPLE_API_KEY` | key id of the App Store Connect API key |
+| `APPLE_API_ISSUER` | issuer id (a UUID) of the App Store Connect API keys |
+| `APPLE_API_KEY_P8` | the text of `AuthKey_<key id>.p8`, including its BEGIN and END lines |
 
-   Build the dmg from the signed app, notarise the dmg (it notarises the app inside), then staple.
-4. Secrets needed: `MACOS_CERTIFICATE_P12` (base64), `MACOS_CERTIFICATE_PASSWORD`,
-   `MACOS_KEYCHAIN_PASSWORD` (temporary keychain on the runner), `APPLE_ID`, `APPLE_TEAM_ID`,
-   `APPLE_APP_PASSWORD` (an app-specific password, not the account password). Import the
-   certificate into a temporary keychain with `security import` at the start of the
-   `bundle-macos` job and delete the keychain at the end.
+GitHub never shows a secret again: copying them from another repository means setting them again from
+the original files.
+
+**Certificate** (needs a paid Apple Developer Program membership; only the Account Holder can create
+this type):
+
+1. In Keychain Access: Certificate Assistant > Request a Certificate From a Certificate Authority,
+   saved to disk.
+2. On <https://developer.apple.com/account/resources/certificates>, create a *Developer ID
+   Application* certificate (intermediate: G2 Sub-CA) from that request. Download it and open it, so
+   that it joins its private key in the login keychain.
+3. In Keychain Access > My Certificates, select the certificate (it must show its private key) and
+   export it as `.p12` with a password.
+4. `security find-identity -v -p codesigning` prints the identity for `APPLE_SIGNING_IDENTITY`.
+
+**API key**: on <https://appstoreconnect.apple.com/access/integrations/api>, tab *Team Keys*, generate a
+key with the *Developer* role. The page shows the key id and the issuer id. The `.p8` file can be
+downloaded only once.
+
+**Store them** (commands without a value ask for it, which keeps it out of the shell history):
+
+```bash
+base64 -i certificate.p12 | gh secret set APPLE_CERTIFICATE -R <owner>/<repo>
+gh secret set APPLE_CERTIFICATE_PASSWORD -R <owner>/<repo>
+gh secret set APPLE_SIGNING_IDENTITY -R <owner>/<repo>
+gh secret set APPLE_API_KEY -R <owner>/<repo>
+gh secret set APPLE_API_ISSUER -R <owner>/<repo>
+gh secret set APPLE_API_KEY_P8 -R <owner>/<repo> < AuthKey_<key id>.p8
+```
+
+Never commit any of these files.
+
+### Without the secrets
+
+If `APPLE_CERTIFICATE` is empty (forks, or secrets not added yet) the job still succeeds, also for a
+`v*` tag: the app is signed ad hoc, and the run shows a warning and a "NOT notarized" section in its
+summary. Gatekeeper blocks such an app on first launch (System Settings > Privacy & Security > Open
+Anyway, or `xattr -dr com.apple.quarantine ScaleUP.app`). **Check the summary of a dry run before
+tagging.** If `APPLE_CERTIFICATE` is set and another secret is missing, the job fails.
+
+### What the job does
+
+1. Imports the `.p12` into a temporary keychain under `$RUNNER_TEMP` and writes the `.p8` next to it,
+   readable by the runner user only. An `always()` step deletes both right after packaging.
+2. Signs with `codesign --options runtime --timestamp`, inside out: every Mach-O in the bundle, then
+   the bundle. `--deep` is used to verify, not to sign. The loose binaries of the `.tar.gz` are signed
+   the same way.
+3. Submits the app and the loose binaries in one zip with `xcrun notarytool submit --wait`, prints the
+   notary log, stops unless the status is `Accepted`, and staples the app.
+4. Builds the dmg from the stapled app, signs it, notarizes it and staples it.
+5. Packs the `.tar.gz`. Archives and bare executables cannot carry a stapled ticket, so Gatekeeper
+   looks up the ticket of the command-line binaries online.
+6. Verifies: `codesign --verify --deep --strict`, Developer ID, timestamp and hardened runtime on
+   every Mach-O, `stapler validate` and `spctl --assess` on the app, the dmg and the app inside the
+   mounted dmg, and `scaleup --version`. `scaleup devices` also runs, but only as information: the
+   GPU of the runner is virtual. An ad-hoc build is checked too: bundle signature, dmg content and
+   `scaleup --version`.
+
+### Entitlements: none
+
+ONNX Runtime is linked statically, and its CoreML provider and wgpu's Metal backend use frameworks
+signed by Apple. ScaleUP loads no plug-ins, does not generate machine code and is not sandboxed. A
+`libonnxruntime*.dylib`, should a future `ort` produce one, is signed with the same identity and so
+passes library validation. An exception (`com.apple.security.cs.disable-library-validation`, on the
+executables only) becomes necessary only to load code signed by someone else, for example a
+user-supplied ONNX Runtime through `load-dynamic`.
+
+### Testing
+
+Push a `release-dry-run/<name>` branch, or start the workflow by hand: it signs and notarizes like a
+tag but publishes nothing. On a Mac (notarizing needs `jq`):
+
+```bash
+export SCALEUP_SIGN_IDENTITY="Developer ID Application: <name> (<TEAMID>)"
+export APPLE_API_KEY=<key id> APPLE_API_ISSUER=<issuer id> APPLE_API_KEY_PATH=<path>/AuthKey_<key id>.p8
+packaging/bundle_macos.sh <version> target/aarch64-apple-darwin/release
+packaging/verify_macos.sh <version> developer-id
+```
+
+Without these variables the first script signs ad hoc (verify with `ad-hoc`); with the identity alone
+it signs but does not notarize.
 
 ## Linux
 
@@ -64,9 +135,10 @@ detached signature (`gpg --armor --detach-sign`) and publish the public key, or 
 repository (reprepro, aptly) signed with a release key. Secrets: `GPG_PRIVATE_KEY`,
 `GPG_PASSPHRASE`.
 
-## Checklist when implementing
+## Checklist when implementing Windows or Linux signing
 
 - Sign before packaging, verify after, and fail the job if verification fails.
 - Timestamp every signature so it outlives the certificate.
-- Keep the unsigned path working for forks without secrets (`if: secrets.X != ''` guards).
+- Keep the unsigned path working for forks without secrets. An `if:` expression cannot read
+  `secrets`: test the value in a step's shell and set a step output, as `macos_signing_setup.sh` does.
 - Document in `CHANGELOG.md` the first release that ships signed binaries.

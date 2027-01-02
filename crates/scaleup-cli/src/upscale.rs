@@ -80,7 +80,11 @@ impl Ctx<'_> {
             self.upscale.as_ref().map(|u| u.id),
             self.extend.map(|e| &e.fill),
             self.inpaint_id,
-            self.opts,
+            // The loaded model knows its scale; the id only suggests one.
+            &match &self.upscale {
+                Some(u) => self.opts.for_naming(u.model.scale()),
+                None => self.opts.clone(),
+            },
             format,
         )
     }
@@ -270,6 +274,8 @@ fn run(
             tta: up.tta,
             output_scale: up.scale,
             output_width: up.width,
+            output_height: up.height,
+            sharpen: up.sharpen,
         },
         None => UpscaleOptions::default(),
     };

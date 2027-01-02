@@ -45,6 +45,15 @@ fn overlap_for(graph: &Graph) -> u32 {
     }
 }
 
+/// Whether `graph` normalises over its whole input, which makes its output depend on the tile:
+/// RealPLKSR without layer norm.
+fn normalises_whole_input(graph: &Graph) -> bool {
+    graph
+        .layers
+        .iter()
+        .any(|l| matches!(l.kind, LayerKind::GroupNorm { .. }))
+}
+
 /// A network (from an ncnn file or a state dict) ready to run on one device.
 pub struct GraphModel {
     graph: Graph,
@@ -103,6 +112,10 @@ impl Model for GraphModel {
     /// From the receptive radius, see [`overlap_for`]: the file does not name its architecture.
     fn preferred_overlap(&self) -> u32 {
         overlap_for(&self.graph)
+    }
+
+    fn blends(&self) -> bool {
+        normalises_whole_input(&self.graph)
     }
 
     fn run(&self, tile: &Image32) -> Result<Image32> {
@@ -207,6 +220,21 @@ mod tests {
     }
 
     #[test]
+    fn only_group_norm_networks_blend_their_tiles() {
+        for (name, blends) in [
+            ("tiny_realplksr_gn.pth", true),
+            ("tiny_realplksr_gn_ea.pth", true),
+            ("tiny_realplksr_ln.pth", false),
+            ("tiny_realplksr_ln_ea.pth", false),
+            ("tiny_compact.pth", false),
+            ("tiny_esrgan.pth", false),
+        ] {
+            let (graph, _) = crate::load_graph(&sd_fixture(name)).unwrap();
+            assert_eq!(super::normalises_whole_input(&graph), blends, "{name}");
+        }
+    }
+
+    #[test]
     fn refuses_onnx_files() {
         let Some(b) = backend() else { return };
         assert!(!b.handles(Path::new("model.onnx")));
@@ -245,9 +273,9 @@ mod tests {
         assert!((mean - input_mean).abs() < 0.1, "{mean} vs {input_mean}");
     }
 
-    /// Away from the image edge (a whole run zero-pads there, tiles see reflected context) tiling
-    /// must not change the result once the overlap covers the receptive radius of the network: 34
-    /// input pixels for this 34-convolution model, and overlap is capped at a quarter tile.
+    /// Up to the image border, tiling must not change the result once the overlap covers the
+    /// receptive radius of the network: 34 input pixels for this 34-convolution model, and overlap
+    /// is capped at a quarter tile.
     #[test]
     fn tiled_equals_whole_within_tolerance() {
         let (Some(b), Some(p)) = (backend(), model_path("upscayl-lite-4x")) else {
@@ -257,11 +285,10 @@ mod tests {
         let img = picture(300, 220);
         let whole = m.run(&img).unwrap();
         let tiled = run_tiled(m.as_ref(), &img, 128, 32, &mut |_, _| true).unwrap();
-        let margin = 40 * 4;
         let mut worst = 0.0f32;
         for c in 0..3 {
-            for y in margin..whole.height - margin {
-                for x in margin..whole.width - margin {
+            for y in 0..whole.height {
+                for x in 0..whole.width {
                     worst = worst.max((whole.get(c, x, y) - tiled.get(c, x, y)).abs());
                 }
             }
@@ -450,12 +477,11 @@ mod tests {
         let img = picture(300, 220);
         let whole = m.run(&img).unwrap();
         let tiled = run_tiled(m.as_ref(), &img, 160, 40, &mut |_, _| true).unwrap();
-        let margin = 40 * 4;
         let mut worst = 0.0f32;
         let mut largest = 0.0f32;
         for c in 0..3 {
-            for y in margin..whole.height - margin {
-                for x in margin..whole.width - margin {
+            for y in 0..whole.height {
+                for x in 0..whole.width {
                     worst = worst.max((whole.get(c, x, y) - tiled.get(c, x, y)).abs());
                     largest = largest.max(whole.get(c, x, y).abs());
                 }

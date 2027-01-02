@@ -4,6 +4,7 @@ use eframe::egui;
 use scaleup_core::registry::SOURCE_HUB;
 use scaleup_core::{ModelEntry, ModelKind, Registry};
 
+use crate::ui::hub_dialog::{BUSY_HOVER, Confirm};
 use crate::ui::theme;
 
 include!(concat!(env!("OUT_DIR"), "/licenses.rs"));
@@ -31,6 +32,7 @@ pub struct ModelsDialog {
     pub open: bool,
     /// The model whose license text shows under the list.
     license_of: Option<String>,
+    confirm: Confirm,
 }
 
 /// What a model does: its scale for an upscaler, "Extend" for an inpainting model (scale 1).
@@ -67,10 +69,13 @@ impl ModelsDialog {
     ) -> Option<DialogAction> {
         let mut action = None;
         let mut open = self.open;
+        // Never larger than the app's window, as the model browser.
+        let room =
+            (ctx.content_rect().size() - egui::vec2(24.0, 24.0)).max(egui::vec2(320.0, 240.0));
         egui::Window::new("Models")
             .open(&mut open)
-            .default_width(680.0)
-            .default_height(460.0)
+            .default_size(egui::vec2(880.0, 460.0).min(room))
+            .max_size(room)
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(ctx.content_rect().center())
             .collapsible(false)
@@ -86,8 +91,10 @@ impl ModelsDialog {
                 } else {
                     f32::INFINITY
                 };
-                egui::ScrollArea::vertical()
+                // Sideways too: the six columns are wider than a zoomed or very small window.
+                egui::ScrollArea::both()
                     .id_salt("models_list")
+                    .auto_shrink([false, true])
                     .max_height(list_height)
                     .show(ui, |ui| {
                         egui::Grid::new("models_grid")
@@ -135,7 +142,7 @@ impl ModelsDialog {
         busy: bool,
         action: &mut Option<DialogAction>,
     ) {
-        // An inpainting model says what it suits under its name, as the pickers do.
+        // A model of the catalogue says what it suits under its name, as the pickers do.
         ui.vertical(|ui| {
             ui.set_max_width(GOOD_FOR_WIDTH);
             ui.label(&e.name).on_hover_text(&e.id);
@@ -151,13 +158,14 @@ impl ModelsDialog {
         });
         if registry.is_downloaded(&e.id) {
             ui.horizontal(|ui| {
-                ui.weak("Downloaded");
-                if ui.add_enabled(!busy, egui::Button::new("Delete")).clicked() {
+                ui.weak("Installed");
+                if self.confirm.delete_button(ui, &e.id, !busy) {
                     *action = Some(delete_action(e));
                 }
             });
         } else if ui
             .add_enabled(!busy, egui::Button::new("Download"))
+            .on_disabled_hover_text(BUSY_HOVER)
             .clicked()
         {
             *action = Some(DialogAction::Download(e.id.clone()));
@@ -207,6 +215,43 @@ mod tests {
         assert_eq!(kind_label(lama), "Extend · LaMa");
         let up = registry.upscalers().next().unwrap();
         assert_eq!(kind_label(up), format!("{}× {}", up.scale, up.arch));
+    }
+
+    #[test]
+    fn delete_asks_twice_and_the_window_fits_a_small_screen() {
+        use egui_kittest::kittest::Queryable as _;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::with_dir(dir.path().to_path_buf());
+        std::fs::write(registry.local_path("lama-512"), b"x").unwrap();
+        let dialog = ModelsDialog {
+            open: true,
+            ..ModelsDialog::default()
+        };
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size([600.0, 400.0])
+            .build_ui_state(
+                move |ui, (d, out): &mut (ModelsDialog, Vec<DialogAction>)| {
+                    let ctx = ui.ctx().clone();
+                    out.extend(d.show(&ctx, &registry, false));
+                },
+                (dialog, Vec::new()),
+            );
+        for _ in 0..4 {
+            harness.step();
+        }
+        let window = harness
+            .get_by_role_and_label(egui::Role::Window, "Models")
+            .rect();
+        assert!(harness.ctx.content_rect().contains_rect(window), "{window}");
+        harness.get_by_label("Installed");
+        // The button may be scrolled out of sight here: press it the way a screen reader does.
+        harness.get_by_label("Delete").click_accesskit();
+        harness.step();
+        harness.step();
+        assert!(harness.state().1.is_empty());
+        harness.get_by_label("Confirm delete").click_accesskit();
+        harness.step();
+        assert_eq!(harness.state().1, [DialogAction::Delete("lama-512".into())]);
     }
 
     #[test]

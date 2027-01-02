@@ -100,11 +100,25 @@ pub fn size_text(s: &Settings, source: [u32; 2]) -> Result<String, String> {
             w + m.left + m.right,
             h + m.top + m.bottom
         )),
-        None => Err(match s.extend_summary(Some(source)) {
+        None => Err(match s.extend_summary(Some(source), None) {
             Some(Err(e)) => e,
             _ => "These margins cannot be used".into(),
         }),
     }
+}
+
+/// The keys that change what a handle drag does, shown while no canvas is added yet.
+pub const DRAG_KEYS_HINT: &str = "Shift: all sides · Alt: opposite side";
+
+/// Whether [`DRAG_KEYS_HINT`] has room in a row of chips `row` points wide, after those already in
+/// `ui`.
+pub fn drag_keys_hint_fits(ui: &egui::Ui, row: f32) -> bool {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let text = ui
+        .painter()
+        .layout_no_wrap(DRAG_KEYS_HINT.into(), font, Color32::WHITE);
+    // 12: the chip's margins.
+    row >= 520.0 && ui.available_width() >= text.size().x + 12.0
 }
 
 // ----------------------------------------------------------------------------------- keyboard
@@ -236,6 +250,11 @@ impl EditView {
     /// Forgets a drag in progress.
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// True while a handle is dragged: the view must stay as it was when the drag began.
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
     }
 
     /// The canvas size in source pixels the view fits, for the zoom chips.

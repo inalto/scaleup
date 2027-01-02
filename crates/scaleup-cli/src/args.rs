@@ -230,12 +230,15 @@ pub struct UpscaleOpts {
     /// Model id from the catalogue, or path to an .onnx file
     #[arg(short = 'n', long, default_value = "realesr-general-x4v3")]
     pub model: String,
-    /// Output scale 2..4 (default: the model's scale)
+    /// Output scale 2..4 (default: the model's own scale, 1x models included)
     #[arg(short = 's', long, value_parser = clap::value_parser!(u32).range(2..=4))]
     pub scale: Option<u32>,
-    /// Output width in pixels (overrides -s)
+    /// Output width in pixels, the height follows (overrides -s)
     #[arg(short = 'w', long, value_parser = clap::value_parser!(u32).range(1..))]
     pub width: Option<u32>,
+    /// Output height in pixels, the width follows (overrides -s; not with -w)
+    #[arg(long, conflicts_with = "width", value_parser = clap::value_parser!(u32).range(1..))]
+    pub height: Option<u32>,
     /// Tile size, 0 = automatic, otherwise at least 32
     #[arg(short = 't', long, default_value_t = 0, value_parser = parse_tile)]
     pub tile: u32,
@@ -248,6 +251,9 @@ pub struct UpscaleOpts {
     /// Run the model twice
     #[arg(long)]
     pub double: bool,
+    /// Sharpen the result, 0 (off) to 100
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub sharpen: u8,
     #[command(flatten)]
     pub canvas: CanvasArgs,
     /// Accepted for upscayl-bin compatibility, ignored

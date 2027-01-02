@@ -3,6 +3,7 @@
 pub mod catalog;
 pub mod convert;
 pub mod download;
+pub(crate) mod guard;
 pub mod installed;
 pub mod license;
 pub mod recommend;
@@ -19,6 +20,7 @@ pub use download::{
     Host, Http, HttpResponse, UreqHttp, classify_url, expected_file_name, import_file, install,
     pick_resource, uninstall,
 };
+pub use guard::is_unsupported_arch;
 pub use installed::{Installed, InstalledModel};
 pub use license::{LicenseClass, classify_license, commercial_ok};
 pub use recommend::{Ask, Content, Goal, Recommendation, SpeedPref, recommend};

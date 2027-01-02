@@ -21,7 +21,7 @@ pub(super) fn load(sd: &StateDict) -> Result<ArchSpec> {
     // body.0 conv, body.1 PReLU, num_conv × (conv, PReLU), then the last conv.
     if highest < 2 || !highest.is_multiple_of(2) {
         return Err(ScaleUpError::Model(format!(
-            "Compact: body.{highest} is the last layer, expected a convolution at an even index ≥ 2"
+            "Compact: body.{highest} is the last layer, expected a convolution at an even index from 2 up"
         )));
     }
     let in_nc = dim(sd, "body.0.weight", 4, 1)?;

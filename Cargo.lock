@@ -3194,6 +3194,7 @@ version = "2.0.0-rc.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "37c87aa7a90b7ff3e0fe36cccd475df8d67f15f07f4d6c370c4b38464232813c"
 dependencies = [
+ "half",
  "ndarray",
  "ort-sys",
  "smallvec",
@@ -3998,9 +3999,10 @@ dependencies = [
 
 [[package]]
 name = "scaleup-app"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "arboard",
+ "dirs",
  "eframe",
  "egui_kittest",
  "image",
@@ -4016,7 +4018,7 @@ dependencies = [
 
 [[package]]
 name = "scaleup-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -4033,9 +4035,10 @@ dependencies = [
 
 [[package]]
 name = "scaleup-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "dirs",
+ "half",
  "image",
  "ndarray",
  "ort",
@@ -4050,7 +4053,7 @@ dependencies = [
 
 [[package]]
 name = "scaleup-wgpu"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytemuck",
  "half",

@@ -25,11 +25,13 @@ pub fn apply(ctx: &egui::Context) {
             let dark = theme == Theme::Dark;
             let v = &mut style.visuals;
             // Secondary text keeps a readable contrast on the panels (the default fades too far).
+            // The light one also reads on the darker stage (the empty-state hint).
             v.weak_text_color = Some(if dark {
                 Color32::from_gray(150)
             } else {
-                Color32::from_gray(95)
+                Color32::from_gray(88)
             });
+            v.warn_fg_color = warn_text(v);
             v.error_fg_color = if dark {
                 Color32::from_rgb(255, 120, 110)
             } else {
@@ -54,6 +56,15 @@ pub fn apply(ctx: &egui::Context) {
                 ACCENT
             };
             v.slider_trailing_fill = true;
+            // The ring of a focused widget (and of a pressed one).
+            v.widgets.active.bg_stroke = Stroke::new(
+                2.0,
+                if dark {
+                    Color32::from_rgb(140, 170, 255)
+                } else {
+                    ACCENT
+                },
+            );
             let radius = CornerRadius::same(RADIUS);
             v.window_corner_radius = radius;
             v.menu_corner_radius = radius;
@@ -67,6 +78,15 @@ pub fn apply(ctx: &egui::Context) {
                 w.corner_radius = radius;
             }
         });
+    }
+}
+
+/// Warning text that reads on the panels of either theme.
+pub fn warn_text(v: &egui::Visuals) -> Color32 {
+    if v.dark_mode {
+        Color32::from_rgb(230, 170, 60)
+    } else {
+        Color32::from_rgb(138, 90, 0)
     }
 }
 
@@ -180,6 +200,19 @@ pub fn primary_button<'a>(text: &str) -> egui::Button<'a> {
     .fill(ACCENT)
 }
 
+/// A link that is as tall as a button, so it is as easy to hit. It has no frame until the
+/// pointer is over it or it has the focus.
+pub fn link_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let color = ui.visuals().hyperlink_color;
+    let height = ui.spacing().interact_size.y;
+    ui.add(
+        egui::Button::new(egui::RichText::new(text).color(color))
+            .frame_when_inactive(false)
+            .min_size(vec2(0.0, height)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// The title of a group of controls in a side panel.
 pub fn section(ui: &mut egui::Ui, title: &str) -> egui::Response {
     ui.add_space(4.0);
@@ -215,6 +248,26 @@ mod tests {
     }
 
     #[test]
+    fn a_link_button_is_as_tall_as_a_button_and_clicks() {
+        use egui_kittest::kittest::Queryable as _;
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui, clicks: &mut u32| {
+                apply(ui.ctx());
+                if link_button(ui, "Custom file…").clicked() {
+                    *clicks += 1;
+                }
+            },
+            0,
+        );
+        harness.run();
+        let height = harness.get_by_label("Custom file…").rect().height();
+        assert!(height >= 24.0, "{height}");
+        harness.get_by_label("Custom file…").click();
+        harness.run();
+        assert_eq!(*harness.state(), 1);
+    }
+
+    #[test]
     fn secondary_and_error_text_read_on_the_panels() {
         let ctx = egui::Context::default();
         apply(&ctx);
@@ -223,6 +276,22 @@ mod tests {
             let v = &style.visuals;
             let weak = v.weak_text_color.unwrap();
             assert!(contrast(weak, v.panel_fill) >= 4.5, "{theme:?} weak");
+            let stage = stage_fill(v);
+            assert!(contrast(weak, stage) >= 4.5, "{theme:?} weak on stage");
+            assert!(
+                contrast(v.text_color(), stage) >= 4.5,
+                "{theme:?} text on stage"
+            );
+            assert_eq!(v.warn_fg_color, warn_text(v), "{theme:?}");
+            assert!(
+                contrast(v.warn_fg_color, v.panel_fill) >= 4.5,
+                "{theme:?} warning"
+            );
+            // A focus ring is not text: 3:1 is enough.
+            assert!(
+                contrast(v.widgets.active.bg_stroke.color, v.panel_fill) >= 3.0,
+                "{theme:?} focus ring"
+            );
             assert!(
                 contrast(v.error_fg_color, v.panel_fill) >= 4.5,
                 "{theme:?} error"

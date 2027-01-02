@@ -81,8 +81,8 @@ struct SeamReport {
     segments_over_1: f64,
 }
 
-/// Compares two `scale`× outputs, ignoring 64 input pixels around the image: a whole run zero-pads
-/// there, whereas tiles see reflected context.
+/// Compares two `scale`× outputs, ignoring 64 input pixels around the image, as the
+/// figures in `BENCH.md` do.
 fn seam_report(
     whole: &RgbImage,
     tiled: &RgbImage,

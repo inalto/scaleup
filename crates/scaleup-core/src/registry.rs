@@ -146,8 +146,8 @@ pub struct ModelEntry {
     /// Upscaler (the default when the manifest does not say) or inpainter.
     #[serde(default)]
     pub kind: ModelKind,
-    /// One line for people choosing a model: what it does well and where it fails. Empty when the
-    /// catalogue has none (upscalers so far).
+    /// One line for people choosing a model: what it does well and where it fails. Every entry of the
+    /// built-in catalogue has one; empty for imported models and those of OpenModelDB.
     #[serde(default)]
     pub good_for: String,
     /// Conventions of an inpainting model that its graph does not show. Ignored for upscalers.
@@ -163,11 +163,23 @@ impl ModelEntry {
             "span" => Some(16),
             "srvggnetcompact" | "compact" => Some(32),
             "rrdbnet" | "esrgan" => Some(64),
+            // Not measured: the receptive field is unknown, so the wider overlap.
+            "mosr" => Some(64),
             // Not measured: 17x17 kernels give a receptive radius above 100 pixels, and the wgpu
             // backend asks for 64 from the graph of such a model.
             "realplksr" => Some(64),
             _ => None,
         }
+    }
+
+    /// Whether the tiles of this architecture need blending (see [`crate::Model::blends`]): RealPLKSR
+    /// normalises over its whole input unless it was trained with layer norm. The entry does not say
+    /// which, so all of them blend; for one with layer norm that only mixes tiles that already agree.
+    pub fn blends(&self) -> bool {
+        // The DySample variant differs in the upsampler alone.
+        ["realplksr", "realplksr-dysample"]
+            .iter()
+            .any(|a| self.arch.eq_ignore_ascii_case(a))
     }
 }
 
@@ -585,13 +597,30 @@ fn download_verified(
     Ok(())
 }
 
-/// Upscayl's rule: `x2`/`2x` → 2, `x3`/`3x` → 3, anything else → 4 (case-insensitive).
+/// Upscayl's rule: `x2`/`2x` → 2, `x3`/`3x` → 3, anything else → 4 (case-insensitive), plus
+/// `x1`/`1x` → 1 for restoration models, where the 1 is a number of its own, the `x` of `x1` does
+/// not end a word (`flux1`) and the name says no 4.
 pub fn scale_from_name(name: &str) -> u32 {
     let n = name.to_ascii_lowercase();
+    let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
     if n.contains("x2") || n.contains("2x") {
         2
     } else if n.contains("x3") || n.contains("3x") {
         3
+    } else if n.contains("x4") || n.contains("4x") {
+        4
+    } else if n
+        .match_indices("1x")
+        .any(|(i, _)| !digit(n[..i].chars().next_back()))
+        || n.match_indices("x1").any(|(i, _)| {
+            !digit(n[i + 2..].chars().next())
+                && !n[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric)
+        })
+    {
+        1
     } else {
         4
     }
@@ -736,6 +765,7 @@ mod tests {
     }
     use crate::ScaleUpError;
     use sha2::{Digest, Sha256};
+    use std::collections::HashSet;
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -803,9 +833,26 @@ mod tests {
         assert_eq!(arch("compact").preferred_overlap(), Some(32));
         assert_eq!(arch("span").preferred_overlap(), Some(16));
         assert_eq!(arch("dat").preferred_overlap(), None);
+        assert_eq!(arch("MoSR").preferred_overlap(), Some(64));
         // From the receptive radius of its 17x17 kernels, as the wgpu graph gives it.
         assert_eq!(arch("realplksr").preferred_overlap(), Some(64));
         assert_eq!(arch("RealPLKSR").preferred_overlap(), Some(64));
+    }
+
+    #[test]
+    fn realplksr_entries_blend_their_tiles() {
+        let arch = |a: &str| ModelEntry {
+            arch: a.into(),
+            ..entry("m", String::new(), String::new())
+        };
+        for a in ["realplksr", "RealPLKSR", "realplksr-dysample"] {
+            assert!(arch(a).blends(), "{a}");
+        }
+        for a in [
+            "RRDBNet", "esrgan", "SPAN", "compact", "dat", "onnx", "plksr",
+        ] {
+            assert!(!arch(a).blends(), "{a}");
+        }
     }
 
     fn installed_model(
@@ -1023,7 +1070,7 @@ mod tests {
     }
 
     #[test]
-    fn every_inpainting_model_says_what_it_is_good_for() {
+    fn every_catalogue_model_says_what_it_is_good_for() {
         let dir = tempfile::tempdir().unwrap();
         let reg = Registry::with_dir(dir.path().to_path_buf());
         let good_for = |id: &str| reg.get(id).unwrap().good_for.as_str();
@@ -1039,8 +1086,8 @@ mod tests {
             good_for("lama-manga"),
             "Illustrations and flat colour, fast on the GPU. Blurs photo detail on large margins."
         );
-        for e in reg.inpainters() {
-            assert!(!e.good_for.is_empty(), "{}", e.id);
+        for e in reg.entries() {
+            assert!(!e.good_for.trim().is_empty(), "{}", e.id);
             // Plain text: ASCII plus the three symbols the app's fonts are known to draw.
             assert!(
                 e.good_for
@@ -1050,7 +1097,10 @@ mod tests {
                 e.id
             );
         }
-        assert!(reg.upscalers().all(|e| e.good_for.is_empty()));
+        assert_eq!(
+            good_for("realesr-general-x4v3"),
+            "Photos with little time or no GPU: small and fast, slightly softer."
+        );
     }
 
     #[test]
@@ -1116,11 +1166,66 @@ mod tests {
         }
     }
 
+    /// What a slip in one entry of the manifest would break: the download, the check of its
+    /// sha256, or what the user is told about the licence.
+    #[test]
+    fn manifest_entries_are_consistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let licenses = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/licenses");
+        let (mut ids, mut urls, mut hashes) = (HashSet::new(), HashSet::new(), HashSet::new());
+        for e in Registry::with_dir(dir.path().to_path_buf()).entries() {
+            let id = e.id.as_str();
+            assert!(ids.insert(id.to_lowercase()), "{id}: id used twice");
+            assert!(urls.insert(e.url.clone()), "{id}: URL used twice");
+            assert!(hashes.insert(e.sha256.clone()), "{id}: sha256 used twice");
+            assert!(
+                e.sha256.len() == 64
+                    && e.sha256.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+                "{id}: {}",
+                e.sha256
+            );
+            assert!(e.size_bytes > 1_000_000, "{id}: {} bytes", e.size_bytes);
+            // Our release names its files after the id; elsewhere the commit is pinned.
+            let ours =
+                format!("https://github.com/inalto/scaleup/releases/download/models-v1/{id}.onnx");
+            let pinned = e
+                .url
+                .strip_prefix("https://huggingface.co/")
+                .and_then(|rest| rest.split_once("/resolve/"))
+                .and_then(|(_, rest)| rest.split_once('/'))
+                .is_some_and(|(commit, _)| {
+                    commit.len() == 40 && commit.chars().all(|c| c.is_ascii_hexdigit())
+                });
+            assert!(e.url == ours || pinned, "{id}: {}", e.url);
+            assert!((1..=4).contains(&e.scale), "{id}: scale {}", e.scale);
+            if e.kind == ModelKind::Upscale {
+                // The command line names results by the id.
+                assert_eq!(scale_from_name(id), e.scale, "{id}");
+            }
+            assert_eq!(e.commercial, !e.license.contains("-NC"), "{id}");
+            // The text is that of the licence the entry names.
+            let title = match e.license.as_str() {
+                "BSD-3-Clause" => "BSD 3-Clause License",
+                "CC-BY-4.0" => "Attribution 4.0 International",
+                "CC-BY-SA-4.0" => "Attribution-ShareAlike 4.0 International",
+                "CC-BY-NC-SA-4.0" => "Attribution-NonCommercial-ShareAlike 4.0 International",
+                "MIT" => "MIT License",
+                "Apache-2.0" => "Apache License",
+                other => panic!("{id}: no title known for {other}"),
+            };
+            let text = std::fs::read_to_string(licenses.join(format!("{id}.txt"))).unwrap();
+            assert!(
+                text.lines().any(|l| l.trim() == title),
+                "{id}: no '{title}'"
+            );
+        }
+    }
+
     #[test]
     fn manifest_parses_and_has_default_tag() {
         let dir = tempfile::tempdir().unwrap();
         let reg = Registry::with_dir(dir.path().to_path_buf());
-        assert_eq!(reg.entries().len(), 11);
+        assert_eq!(reg.entries().len(), 20);
         let defaults = |it: Vec<&ModelEntry>| {
             it.into_iter()
                 .filter(|e| e.tags.iter().any(|t| t == "default"))
@@ -1158,6 +1263,17 @@ mod tests {
         assert_eq!(scale_from_name("model_X3.onnx"), 3);
         assert_eq!(scale_from_name("2X-thing"), 2);
         assert_eq!(scale_from_name("plain"), 4);
+        assert_eq!(scale_from_name("1xDeJPG_realplksr"), 1);
+        assert_eq!(scale_from_name("denoise-x1"), 1);
+        assert_eq!(scale_from_name("1X_DeH264.onnx"), 1);
+        // Not a 1: part of a longer number, or a name that also says 4.
+        assert_eq!(scale_from_name("model_x16"), 4);
+        assert_eq!(scale_from_name("11x-thing"), 4);
+        assert_eq!(scale_from_name("4x_net_x1"), 4);
+        // Nor where the x ends a word.
+        assert_eq!(scale_from_name("flux1-sharp"), 4);
+        assert_eq!(scale_from_name("x1-dejpg"), 1);
+        assert_eq!(scale_from_name("realesr-general-x4v3"), 4);
     }
 
     #[test]
