@@ -1346,7 +1346,7 @@ mod tests {
                     assert_eq!(margins, Margins::default());
                     assert_eq!(which, Which::Before);
                     assert_eq!(size, [9, 9]);
-                    assert_eq!(image.size, [9, 9]);
+                    assert_eq!(image.resolution(), [9, 9]);
                     return;
                 }
                 WorkerEvent::Error(e) => panic!("{e}"),
@@ -2143,7 +2143,7 @@ mod tests {
             panic!("{evs:?}")
         };
         assert_eq!(id, "test-direct");
-        assert_eq!(lr.as_ref().map(|i| i.size), Some([256, 128]));
+        assert_eq!(lr.as_ref().map(|i| i.resolution()), Some([256, 128]));
         assert!(sr.is_none(), "plain http is never fetched");
         let cache = d.path().join("models").join("hub").join("thumbs");
         assert!(cache.join(crate::thumbs::cache_key(THUMB_URL)).is_file());

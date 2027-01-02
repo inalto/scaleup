@@ -159,7 +159,7 @@ pub fn thumb_size(result: [u32; 2]) -> Vec2 {
 /// grid of up to 4×4 samples of the source area it covers: fast enough for the UI thread on a
 /// 4096 px preview, and smooth enough for a thumbnail.
 pub fn thumbnail(image: &egui::ColorImage, max: usize) -> egui::ColorImage {
-    let [w, h] = image.size;
+    let [w, h] = image.resolution();
     let long = w.max(h).max(1);
     if long <= max || w == 0 || h == 0 {
         return image.clone();
@@ -177,7 +177,7 @@ pub fn thumbnail(image: &egui::ColorImage, max: usize) -> egui::ColorImage {
                 let y = y0 + (y1 - y0) * sy / 4;
                 for sx in 0..4 {
                     let x = x0 + (x1 - x0) * sx / 4;
-                    let c = image.pixels[y * w + x];
+                    let c = image.pixels()[y * w + x];
                     for (s, v) in sum.iter_mut().zip(c.to_array()) {
                         *s += u32::from(v);
                     }
@@ -544,7 +544,12 @@ fn step_thumb(
         match texture {
             Some(t) => {
                 let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                painter.image(t.id(), fit_inside(t.size_vec2(), rect), uv, Color32::WHITE);
+                painter.image(
+                    t.id(),
+                    fit_inside(t.resolution_vec2(), rect),
+                    uv,
+                    Color32::WHITE,
+                );
             }
             None => {
                 painter.text(
@@ -717,20 +722,20 @@ mod tests {
     fn a_thumbnail_has_at_most_128_pixels_on_its_long_side() {
         let big = egui::ColorImage::filled([4096, 1024], Color32::from_rgb(200, 100, 50));
         let t = thumbnail(&big, THUMB_SIDE);
-        assert_eq!(t.size, [128, 32]);
+        assert_eq!(t.resolution(), [128, 32]);
         assert!(
-            t.pixels
+            t.pixels()
                 .iter()
                 .all(|&c| c == Color32::from_rgb(200, 100, 50))
         );
         let tall = egui::ColorImage::filled([300, 3000], Color32::WHITE);
-        assert_eq!(thumbnail(&tall, THUMB_SIDE).size, [13, 128]);
+        assert_eq!(thumbnail(&tall, THUMB_SIDE).resolution(), [13, 128]);
         // A small picture is kept as it is.
         let small = egui::ColorImage::filled([20, 10], Color32::BLACK);
-        assert_eq!(thumbnail(&small, THUMB_SIDE).size, [20, 10]);
+        assert_eq!(thumbnail(&small, THUMB_SIDE).resolution(), [20, 10]);
         // A 1-pixel line survives.
         let thin = egui::ColorImage::filled([1000, 1], Color32::WHITE);
-        assert_eq!(thumbnail(&thin, THUMB_SIDE).size, [128, 1]);
+        assert_eq!(thumbnail(&thin, THUMB_SIDE).resolution(), [128, 1]);
     }
 
     #[test]
@@ -739,13 +744,13 @@ mod tests {
         let mut img = egui::ColorImage::filled([256, 4], Color32::BLACK);
         for y in 0..4 {
             for x in 128..256 {
-                img.pixels[y * 256 + x] = Color32::WHITE;
+                img.pixels_mut()[y * 256 + x] = Color32::WHITE;
             }
         }
         let t = thumbnail(&img, 128);
-        assert_eq!(t.size, [128, 2]);
-        assert_eq!(t.pixels[0], Color32::BLACK);
-        assert_eq!(t.pixels[127], Color32::WHITE);
+        assert_eq!(t.resolution(), [128, 2]);
+        assert_eq!(t.pixels()[0], Color32::BLACK);
+        assert_eq!(t.pixels()[127], Color32::WHITE);
     }
 
     #[test]
