@@ -3,9 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use scaleup_core::io::is_supported_input;
-use scaleup_core::resize::target_size;
 use scaleup_core::{
-    ExtendOptions, Fill, MarginSpec, Margins, Registry, ScaleUpError, UpscaleOptions,
+    ExtendOptions, Fill, MarginSpec, Margins, Registry, ScaleUpError, SizePlan, UpscaleOptions,
+    size_plan,
 };
 use serde::{Deserialize, Serialize};
 
@@ -25,7 +25,24 @@ pub enum ExtendMode {
     Aspect,
 }
 
-/// Every setting visible in the sidebar; survives restarts.
+/// What decides the size of the result: the chips of the Size row. New users start with
+/// `Scale(4)`, as before this choice had the others, so an update changes nobody's results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SizeChoice {
+    /// 2, 3 or 4 times the image, whatever the model's own scale is.
+    Scale(u32),
+    /// The size the model produces: 1× for a clean-up model.
+    Model,
+    /// This many pixels wide; the height follows.
+    Width(u32),
+    /// This many pixels high; the width follows.
+    Height(u32),
+    /// Nothing is upscaled: the run only extends the canvas.
+    None,
+}
+
+/// Every setting visible in the sidebar; survives restarts. The size is four fields, kept apart so
+/// that older settings files still load: read it with [`Settings::size_choice`].
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -34,8 +51,16 @@ pub struct Settings {
     /// Upscale factor; `None` only extends the canvas (no model is loaded). Older settings files
     /// hold a plain number, which reads as `Some`.
     pub scale: Option<u32>,
+    /// The result is `width` pixels wide. Overrides the three other size fields.
     pub use_width: bool,
     pub width: u32,
+    /// The result is `height` pixels high. Overrides `use_model_scale` and `scale`.
+    pub use_height: bool,
+    pub height: u32,
+    /// The result keeps the size the model produces. Overrides `scale`.
+    pub use_model_scale: bool,
+    /// Sharpening of the finished image in percent; 0 is off.
+    pub sharpen: u8,
     pub format: String,
     pub quality: u8,
     /// 0 = automatic.
@@ -102,6 +127,10 @@ impl Default for Settings {
             scale: Some(4),
             use_width: false,
             width: 1920,
+            use_height: false,
+            height: 1080,
+            use_model_scale: false,
+            sharpen: 0,
             format: "png".into(),
             quality: 90,
             tile: 0,
@@ -127,28 +156,134 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// The core options these settings stand for. A custom width overrides the scale.
-    pub fn to_options(&self) -> UpscaleOptions {
-        UpscaleOptions {
-            tile_size: self.tile,
-            tta: self.tta,
-            output_scale: if self.use_width { None } else { self.scale },
-            output_width: self.use_width.then_some(self.width),
-            ..UpscaleOptions::default()
+    /// What decides the size of the result.
+    pub fn size_choice(&self) -> SizeChoice {
+        match self.scale {
+            _ if self.use_width => SizeChoice::Width(self.width),
+            _ if self.use_height => SizeChoice::Height(self.height),
+            _ if self.use_model_scale => SizeChoice::Model,
+            Some(s) => SizeChoice::Scale(s),
+            None => SizeChoice::None,
         }
     }
 
-    /// Whether a run loads the upscaling model. A custom width is a resize of its own, so it
-    /// upscales even when the scale is "None", as it overrides any other scale.
-    pub fn upscales(&self) -> bool {
-        self.use_width || self.scale.is_some()
+    /// Makes `size` the one choice. The width and the height typed before are kept.
+    pub fn set_size(&mut self, size: SizeChoice) {
+        self.use_width = matches!(size, SizeChoice::Width(_));
+        self.use_height = matches!(size, SizeChoice::Height(_));
+        self.use_model_scale = size == SizeChoice::Model;
+        match size {
+            SizeChoice::Scale(s) => self.scale = Some(s),
+            SizeChoice::None => self.scale = None,
+            SizeChoice::Width(w) => self.width = w,
+            SizeChoice::Height(h) => self.height = h,
+            SizeChoice::Model => {}
+        }
     }
 
-    /// The upscale factor of the whole run (the scale squared with "Double upscale"), `None` when
-    /// a custom width decides the size or nothing is upscaled.
-    fn factor(&self) -> Option<u32> {
-        let s = self.scale.filter(|_| !self.use_width)?;
-        Some(if self.double { s * s } else { s })
+    /// The core options these settings stand for.
+    pub fn to_options(&self) -> UpscaleOptions {
+        let mut opts = UpscaleOptions {
+            tile_size: self.tile,
+            tta: self.tta,
+            sharpen: self.sharpen.min(100),
+            ..UpscaleOptions::default()
+        };
+        match self.size_choice() {
+            SizeChoice::Scale(s) => opts.output_scale = Some(s),
+            SizeChoice::Width(w) => opts.output_width = Some(w),
+            SizeChoice::Height(h) => opts.output_height = Some(h),
+            // With no size asked for, the core keeps the model's own.
+            SizeChoice::Model | SizeChoice::None => {}
+        }
+        opts
+    }
+
+    /// Whether a run loads the upscaling model: with every size but "None".
+    pub fn upscales(&self) -> bool {
+        self.size_choice() != SizeChoice::None
+    }
+
+    /// The scale of the selected model; `None` for a model file, which has to be loaded to know.
+    pub fn model_scale(&self, registry: &Registry) -> Option<u32> {
+        registry.get(&self.model_id).map(|e| e.scale)
+    }
+
+    /// The factor of the whole run for one pass of `scale`: squared with "Double upscale".
+    fn passes(&self, scale: u32) -> u32 {
+        if self.double { scale * scale } else { scale }
+    }
+
+    /// The size asked for, in words that follow "then" or "Each image": `4×`, `1920 px wide`, or
+    /// `at the model's scale` when that is not known. `None` when nothing is upscaled.
+    fn size_rule(&self, model: Option<u32>) -> Option<String> {
+        Some(match (self.size_choice(), model) {
+            (SizeChoice::None, _) => return None,
+            (SizeChoice::Scale(s), _) | (SizeChoice::Model, Some(s)) => {
+                format!("{}×", self.passes(s))
+            }
+            (SizeChoice::Model, None) => "at the model's scale".into(),
+            (SizeChoice::Width(w), _) => format!("{w} px wide"),
+            (SizeChoice::Height(h), _) => format!("{h} px high"),
+        })
+    }
+
+    /// What the upscaling makes of a `w`×`h` canvas. `Ok(None)` when it cannot be told: the size
+    /// is the model's own and `model`, its scale, is not known. Not for the size "None".
+    fn plan(&self, w: u32, h: u32, model: Option<u32>) -> Result<Option<SizePlan>, ScaleUpError> {
+        if self.size_choice() == SizeChoice::Model && model.is_none() {
+            return Ok(None);
+        }
+        // The size of the result does not depend on the model with any other choice.
+        size_plan(w, h, model.unwrap_or(1), self.double, &self.to_options()).map(Some)
+    }
+
+    /// ` to 4000×3200`: the end of a size line whose canvas is `w`×`h`.
+    fn result_size(&self, w: u32, h: u32, model: Option<u32>) -> Result<String, ScaleUpError> {
+        Ok(match self.plan(w, h, model)? {
+            Some(plan) => format!(" to {}×{}", plan.size.0, plan.size.1),
+            None => " at the model's scale".into(),
+        })
+    }
+
+    /// When the model's own factor is not the size asked for: the short note of the size line,
+    /// `model 4×, resampled`, and the sentence that explains it. `None` when the result is
+    /// what the model produces, or that is not known. `source` as for
+    /// [`Settings::output_summary`].
+    pub fn resample_note(
+        &self,
+        source: Option<[u32; 2]>,
+        model: Option<u32>,
+    ) -> Option<(String, String)> {
+        let factor = self.passes(model?);
+        let size = self.size_choice();
+        let explained = match source {
+            _ if matches!(size, SizeChoice::Model | SizeChoice::None) => return None,
+            Some([w, h]) => {
+                let m = match self.to_extend_options().ok()? {
+                    Some(ext) => ext.margins.resolve(w, h).ok()?,
+                    None => Margins::default(),
+                };
+                let (w, h) = (w + m.left + m.right, h + m.top + m.bottom);
+                let plan = self.plan(w, h, model).ok()??;
+                if !plan.resamples() {
+                    return None;
+                }
+                let ((mw, mh), (ow, oh)) = (plan.model_size, plan.size);
+                format!(
+                    "The model produces {factor}× ({mw}×{mh}); the result is then resampled to \
+                     {ow}×{oh}."
+                )
+            }
+            None => {
+                if matches!(size, SizeChoice::Scale(s) if self.passes(s) == factor) {
+                    return None;
+                }
+                let rule = self.size_rule(model)?;
+                format!("The model produces {factor}×; each result is then resampled to {rule}.")
+            }
+        };
+        Some((format!("model {factor}×, resampled"), explained))
     }
 
     /// Why Start cannot be pressed with these settings, `None` when it can. `source` is the size of
@@ -157,7 +292,8 @@ impl Settings {
         if !self.upscales() && !self.extend_enabled {
             return Some("Turn on Extend canvas or choose a scale".into());
         }
-        match self.extend_summary(source) {
+        // Whether the sizes can be made does not depend on the model.
+        match self.extend_summary(source, None) {
             Some(Err(e)) => Some(format!("Extend canvas: {e}")),
             _ => None,
         }
@@ -165,12 +301,12 @@ impl Settings {
 
     /// These settings with the upscaling left out: what the Extend only button runs.
     pub fn extend_only(&self) -> Settings {
-        Settings {
-            scale: None,
-            use_width: false,
+        let mut s = Settings {
             double: false,
             ..self.clone()
-        }
+        };
+        s.set_size(SizeChoice::None);
+        s
     }
 
     /// Why the Extend only button cannot be pressed, `None` when it can. `source` as for
@@ -237,9 +373,14 @@ impl Settings {
     /// The "resulting size" line of the Extend section, `None` when extension is off. With the
     /// source size: `1200×800 to 1600×800 to 6400×3200`; without it (a folder, where every file has
     /// its own size) the rule, `+64 px each side, then 4×`. With the scale "None" the canvas is the
-    /// final size: `1200×800 to 1600×800`, or the rule alone. `Err` holds why the settings cannot be
-    /// used, for this image when its size is known.
-    pub fn extend_summary(&self, source: Option<[u32; 2]>) -> Option<Result<String, String>> {
+    /// final size: `1200×800 to 1600×800`, or the rule alone. `model` is the scale of the upscaling
+    /// model, when known. `Err` holds why the settings cannot be used, for this image when its size
+    /// is known.
+    pub fn extend_summary(
+        &self,
+        source: Option<[u32; 2]>,
+        model: Option<u32>,
+    ) -> Option<Result<String, String>> {
         let ext = match self.to_extend_options() {
             Ok(None) => return None,
             Ok(Some(ext)) => ext,
@@ -247,10 +388,9 @@ impl Settings {
         };
         let Some([w, h]) = source else {
             let rule = margin_rule(&ext.margins);
-            return Some(Ok(match (self.use_width, self.factor()) {
-                (true, _) => format!("{rule}, then {} px wide", self.width),
-                (false, Some(f)) => format!("{rule}, then {f}×"),
-                (false, None) => rule,
+            return Some(Ok(match self.size_rule(model) {
+                Some(size) => format!("{rule}, then {size}"),
+                None => rule,
             }));
         };
         Some(
@@ -259,12 +399,10 @@ impl Settings {
                 .and_then(|m| {
                     let (cw, ch) = (w + m.left + m.right, h + m.top + m.bottom);
                     let canvas = format!("{w}×{h} to {cw}×{ch}");
-                    let (ow, oh) = match (self.use_width, self.factor()) {
-                        (true, _) => target_size(cw, ch, 1, None, Some(self.width))?,
-                        (false, Some(f)) => (cw * f, ch * f),
-                        (false, None) => return Ok(canvas),
-                    };
-                    Ok(format!("{canvas} to {ow}×{oh}"))
+                    if !self.upscales() {
+                        return Ok(canvas);
+                    }
+                    Ok(canvas + &self.result_size(cw, ch, model)?)
                 })
                 .map_err(option_reason),
         )
@@ -273,26 +411,23 @@ impl Settings {
     /// The size line of the Output section: what the run makes of the picture, with or without
     /// Extend. With Extend on it is [`Settings::extend_summary`]; otherwise `1200×800 to
     /// 4800×3200`, or for a folder (`source` is `None`) `Each image 4×` or `Each image 1920 px
-    /// wide`. `None` when a run neither upscales nor extends.
-    pub fn output_summary(&self, source: Option<[u32; 2]>) -> Option<Result<String, String>> {
+    /// wide`. `None` when a run neither upscales nor extends. `model` as for
+    /// [`Settings::extend_summary`].
+    pub fn output_summary(
+        &self,
+        source: Option<[u32; 2]>,
+        model: Option<u32>,
+    ) -> Option<Result<String, String>> {
         if self.extend_enabled {
-            return self.extend_summary(source);
+            return self.extend_summary(source, model);
         }
-        if !self.upscales() {
-            return None;
-        }
+        let rule = self.size_rule(model)?;
         let Some([w, h]) = source else {
-            return Some(Ok(match self.factor() {
-                Some(f) => format!("Each image {f}×"),
-                None => format!("Each image {} px wide", self.width),
-            }));
-        };
-        let size = match self.factor() {
-            Some(f) => Ok((w * f, h * f)),
-            None => target_size(w, h, 1, None, Some(self.width)),
+            return Some(Ok(format!("Each image {rule}")));
         };
         Some(
-            size.map(|(ow, oh)| format!("{w}×{h} to {ow}×{oh}"))
+            self.result_size(w, h, model)
+                .map(|size| format!("{w}×{h}{size}"))
                 .map_err(option_reason),
         )
     }
@@ -401,13 +536,12 @@ pub fn fill_title(s: &Settings, registry: &Registry) -> String {
 
 /// The history label of a run made with `s`: `Extend +128 px · LaMa (512) · 4×`,
 /// `Extend +10% · Mirror` (extend only), `Upscale 4× · Real-ESRGAN General v3 (fast)`. Names come
-/// from `registry`. Only ASCII, `×` and `·`: the app's fonts have no other symbols.
-pub fn step_label(s: &Settings, registry: &Registry) -> String {
-    let size = match (s.use_width, s.factor()) {
-        (true, _) => Some(format!("{} px wide", s.width)),
-        (false, Some(f)) => Some(format!("{f}×")),
-        (false, None) => None,
-    };
+/// from `registry`; `model` is the scale of the upscaling model, when known. A sharpened result says
+/// so. Only ASCII, `×` and `·`: the app's fonts have no other symbols.
+pub fn step_label(s: &Settings, registry: &Registry, model: Option<u32>) -> String {
+    let size = s.size_rule(model);
+    // Sharpening is part of the upscaling.
+    let sharpen = (s.upscales() && s.sharpen > 0).then(|| format!("sharpen {}", s.sharpen));
     match s.to_extend_options() {
         Ok(Some(ext)) => {
             let mut parts = vec![
@@ -415,13 +549,17 @@ pub fn step_label(s: &Settings, registry: &Registry) -> String {
                 fill_title(s, registry),
             ];
             parts.extend(size);
+            parts.extend(sharpen);
             parts.join(" · ")
         }
-        _ => format!(
-            "Upscale {} · {}",
-            size.unwrap_or_default(),
-            model_name(&s.model_id, registry)
-        ),
+        _ => {
+            let mut parts = vec![
+                format!("Upscale {}", size.unwrap_or_default()),
+                model_name(&s.model_id, registry),
+            ];
+            parts.extend(sharpen);
+            parts.join(" · ")
+        }
     }
 }
 
@@ -685,6 +823,9 @@ pub struct AppState {
     /// The furthest the run in progress has got (`0..=1`), so that the overall progress does not
     /// go back with every phase: see [`AppState::overall_progress`]. Zero outside a run.
     pub progress_floor: f32,
+    /// What the run in progress makes of a single image: `1000×800 to 4000×3200`. `None` outside
+    /// a run, and for a folder.
+    pub run_size: Option<String>,
 }
 
 /// What a selected or dropped path means: a folder is a batch, a supported image a single run.
@@ -706,6 +847,9 @@ pub fn apply_event(state: &mut AppState, ev: WorkerEvent) -> Option<Toast> {
     let toast = reduce(state, ev);
     if !matches!(state.status, Status::Running { .. }) {
         state.progress_floor = 0.0;
+    }
+    if !state.status.is_running() {
+        state.run_size = None;
     }
     if state.log.len() > MAX_LOG_LINES {
         state.log.drain(..state.log.len() - MAX_LOG_LINES);
@@ -917,6 +1061,17 @@ impl AppState {
             Status::Running { .. } => now.max(self.progress_floor),
             _ => now,
         })
+    }
+
+    /// The size line of a run of `s` on the open image or folder, with the note on resampling.
+    pub fn size_line(&self, s: &Settings, model: Option<u32>) -> Option<Result<String, String>> {
+        let line = s.output_summary(self.source_size, model)?;
+        Some(
+            line.map(|line| match s.resample_note(self.source_size, model) {
+                Some((note, _)) => format!("{line} · {note}"),
+                None => line,
+            }),
+        )
     }
 
     /// The status bar text.
@@ -1389,6 +1544,11 @@ mod tests {
         assert_eq!(s.gpu, "auto");
         assert!(!s.tta && !s.double && !s.overwrite && !s.show_nc_models);
         assert_eq!(s.output_dir, None);
+        // The size of new users is what it was before the other choices came.
+        assert_eq!(s.size_choice(), SizeChoice::Scale(4));
+        assert!(!s.use_height && !s.use_model_scale);
+        assert_eq!(s.sharpen, 0);
+        assert_eq!(s.to_options().sharpen, 0);
     }
 
     #[test]
@@ -1398,6 +1558,10 @@ mod tests {
             scale: Some(2),
             use_width: true,
             width: 800,
+            use_height: true,
+            height: 700,
+            use_model_scale: true,
+            sharpen: 35,
             format: "webp".into(),
             quality: 40,
             tile: 256,
@@ -1434,6 +1598,125 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"scale":2}"#).unwrap();
         assert_eq!(s.scale, Some(2));
         assert_eq!(s.format, "png");
+        // A file of 0.5, before the model's scale, the height and the sharpening.
+        let old = r#"{"scale":3,"use_width":false,"width":1000,"quality":80}"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(s.size_choice(), SizeChoice::Scale(3));
+        assert_eq!((s.height, s.sharpen), (1080, 0));
+        let old = r#"{"scale":3,"use_width":true,"width":1000}"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(s.size_choice(), SizeChoice::Width(1000));
+    }
+
+    #[test]
+    fn each_size_choice_is_the_only_one_and_reaches_the_core() {
+        let mut s = Settings::default();
+        let opts = |s: &Settings| {
+            let o = s.to_options();
+            (o.output_scale, o.output_width, o.output_height)
+        };
+        // In an order that leaves each choice to be cleared by the next.
+        for (size, want) in [
+            (SizeChoice::Width(640), (None, Some(640), None)),
+            (SizeChoice::Height(480), (None, None, Some(480))),
+            (SizeChoice::Model, (None, None, None)),
+            (SizeChoice::Scale(2), (Some(2), None, None)),
+            (SizeChoice::Width(640), (None, Some(640), None)),
+            (SizeChoice::None, (None, None, None)),
+        ] {
+            s.set_size(size);
+            assert_eq!(s.size_choice(), size);
+            assert_eq!(opts(&s), want, "{size:?}");
+            assert_eq!(s.upscales(), size != SizeChoice::None);
+            assert_eq!(s.extend_only().size_choice(), SizeChoice::None);
+        }
+        s.sharpen = 40;
+        assert_eq!(s.to_options().sharpen, 40);
+        s.sharpen = 200;
+        assert_eq!(s.to_options().sharpen, 100);
+    }
+
+    #[test]
+    fn the_models_own_scale_and_a_height_have_a_size_line() {
+        let with = |size| {
+            let mut s = Settings::default();
+            s.set_size(size);
+            s
+        };
+        let line = |s: &Settings, source, model| s.output_summary(source, model).unwrap().unwrap();
+        let source = Some([1000, 800]);
+        let mut model = with(SizeChoice::Model);
+        assert_eq!(line(&model, source, Some(4)), "1000×800 to 4000×3200");
+        assert_eq!(line(&model, source, Some(1)), "1000×800 to 1000×800");
+        assert_eq!(line(&model, source, None), "1000×800 at the model's scale");
+        assert_eq!(line(&model, None, Some(1)), "Each image 1×");
+        assert_eq!(line(&model, None, None), "Each image at the model's scale");
+        assert_eq!(model.resample_note(source, Some(4)), None);
+        model.double = true;
+        assert_eq!(line(&model, source, Some(2)), "1000×800 to 4000×3200");
+        let height = with(SizeChoice::Height(400));
+        assert_eq!(line(&height, source, Some(4)), "1000×800 to 500×400");
+        assert_eq!(line(&height, None, Some(4)), "Each image 400 px high");
+        let mut extend = with(SizeChoice::Model);
+        extend.extend_enabled = true;
+        extend.extend_left = 100.0;
+        assert_eq!(
+            line(&extend, source, Some(2)),
+            "1000×800 to 1200×1000 to 2400×2000"
+        );
+        assert_eq!(line(&extend, None, Some(2)), "+100 px each side, then 2×");
+        // A scale the core does not take is an error, not a size.
+        let s = with(SizeChoice::Scale(9));
+        assert!(s.output_summary(source, Some(4)).unwrap().is_err());
+    }
+
+    #[test]
+    fn the_size_line_says_when_the_result_is_resampled() {
+        let mut s = Settings::default();
+        let source = Some([1000, 800]);
+        let note = |s: &Settings, source, model| s.resample_note(source, model);
+        // The model makes the size asked for, or its scale is not known.
+        assert_eq!(note(&s, source, Some(4)), None);
+        assert_eq!(note(&s, None, Some(4)), None);
+        assert_eq!(note(&s, source, None), None);
+        s.set_size(SizeChoice::Scale(2));
+        let (short, long) = note(&s, source, Some(4)).unwrap();
+        assert_eq!(short, "model 4×, resampled");
+        assert_eq!(
+            long,
+            "The model produces 4× (4000×3200); the result is then resampled to 2000×1600."
+        );
+        let (short, long) = note(&s, None, Some(1)).unwrap();
+        assert_eq!(short, "model 1×, resampled");
+        assert_eq!(
+            long,
+            "The model produces 1×; each result is then resampled to 2×."
+        );
+        s.double = true;
+        assert_eq!(note(&s, source, Some(4)).unwrap().0, "model 16×, resampled");
+        s.double = false;
+        // A width that is what the model makes needs no resampling.
+        s.set_size(SizeChoice::Width(4000));
+        assert_eq!(note(&s, source, Some(4)), None);
+        // With an extension the canvas is what the model enlarges.
+        s.extend_enabled = true;
+        s.extend_left = 100.0;
+        let (_, long) = note(&s, source, Some(4)).unwrap();
+        assert!(long.contains("(4800×4000)"), "{long}");
+        let st = AppState {
+            source_size: source,
+            ..AppState::default()
+        };
+        assert_eq!(
+            st.size_line(&s, Some(4)).unwrap().unwrap(),
+            "1000×800 to 1200×1000 to 4000×3333 · model 4×, resampled"
+        );
+        assert!(
+            long.chars()
+                .chain(short.chars())
+                .all(|c| c.is_ascii() || c == '×'),
+            "{long}"
+        );
     }
 
     #[test]
@@ -1534,55 +1817,58 @@ mod tests {
         let mut s = extending(ExtendMode::Pixels, [200.0, 0.0, 200.0, 0.0], "ai");
         s.extend_linked = false;
         assert_eq!(
-            s.extend_summary(Some([1200, 800])),
+            s.extend_summary(Some([1200, 800]), Some(4)),
             Some(Ok("1200×800 to 1600×800 to 6400×3200".into()))
         );
         assert_eq!(
-            s.extend_summary(None),
+            s.extend_summary(None, Some(4)),
             Some(Ok("+200/0/200/0 px (L/T/R/B), then 4×".into()))
         );
         s.extend_linked = true;
         s.extend_left = 64.0;
         assert_eq!(
-            s.extend_summary(None),
+            s.extend_summary(None, Some(4)),
             Some(Ok("+64 px each side, then 4×".into()))
         );
         s.double = true;
         assert_eq!(
-            s.extend_summary(None),
+            s.extend_summary(None, Some(4)),
             Some(Ok("+64 px each side, then 16×".into()))
         );
         s.use_width = true;
         assert_eq!(
-            s.extend_summary(Some([100, 100])),
+            s.extend_summary(Some([100, 100]), Some(4)),
             Some(Ok("100×100 to 228×228 to 1920×1920".into()))
         );
         assert_eq!(
-            s.extend_summary(None),
+            s.extend_summary(None, Some(4)),
             Some(Ok("+64 px each side, then 1920 px wide".into()))
         );
         let mut s = extending(ExtendMode::Percent, [12.5; 4], "ai");
         assert_eq!(
-            s.extend_summary(None),
+            s.extend_summary(None, Some(4)),
             Some(Ok("+12.5% each side, then 4×".into()))
         );
         s.extend_mode = ExtendMode::Aspect;
         assert_eq!(
-            s.extend_summary(None),
+            s.extend_summary(None, Some(4)),
             Some(Ok("grow to 4:3, then 4×".into()))
         );
         // Over the limits for this image: the core's reason, without the error-kind prefix.
         let s = extending(ExtendMode::Pixels, [500.0; 4], "ai");
-        let Some(Err(e)) = s.extend_summary(Some([100, 100])) else {
+        let Some(Err(e)) = s.extend_summary(Some([100, 100]), Some(4)) else {
             panic!()
         };
         assert!(e.starts_with("left margin 500 px exceeds"), "{e}");
         assert!(
             extending(ExtendMode::Pixels, [1.0; 4], "blur")
-                .extend_summary(None)
+                .extend_summary(None, Some(4))
                 .is_some_and(|r| r.is_err())
         );
-        assert_eq!(Settings::default().extend_summary(Some([10, 10])), None);
+        assert_eq!(
+            Settings::default().extend_summary(Some([10, 10]), Some(4)),
+            None
+        );
     }
 
     #[test]
@@ -1657,13 +1943,16 @@ mod tests {
         s.scale = None;
         s.double = true;
         assert_eq!(
-            s.extend_summary(Some([100, 50])),
+            s.extend_summary(Some([100, 50]), Some(4)),
             Some(Ok("100×50 to 228×178".into()))
         );
-        assert_eq!(s.extend_summary(None), Some(Ok("+64 px each side".into())));
+        assert_eq!(
+            s.extend_summary(None, Some(4)),
+            Some(Ok("+64 px each side".into()))
+        );
         s.use_width = true;
         assert_eq!(
-            s.extend_summary(Some([100, 100])),
+            s.extend_summary(Some([100, 100]), Some(4)),
             Some(Ok("100×100 to 228×228 to 1920×1920".into()))
         );
     }
@@ -1688,6 +1977,11 @@ mod tests {
         s.extend_enabled = false;
         s.use_width = true;
         assert_eq!(s.start_blocker(None), None);
+    }
+
+    /// The label with the scale the catalogue gives for the model.
+    fn step_label(s: &Settings, registry: &Registry) -> String {
+        super::step_label(s, registry, s.model_scale(registry))
     }
 
     fn catalogue() -> (tempfile::TempDir, Registry) {
@@ -1730,6 +2024,22 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(step_label(&custom, &reg), "Upscale 2× · my model");
+        // The model's own scale: from the catalogue, or from the loaded file when there is one.
+        let mut own = Settings::default();
+        own.set_size(SizeChoice::Model);
+        own.sharpen = 30;
+        assert_eq!(
+            step_label(&own, &reg),
+            "Upscale 4× · Real-ESRGAN General v3 (fast) · sharpen 30"
+        );
+        own.model_id = custom.model_id.clone();
+        own.sharpen = 0;
+        assert_eq!(
+            super::step_label(&own, &reg, Some(1)),
+            "Upscale 1× · my model"
+        );
+        own.set_size(SizeChoice::Height(700));
+        assert_eq!(step_label(&own, &reg), "Upscale 700 px high · my model");
         // Only characters the app's fonts have.
         for label in [step_label(&s, &reg), step_label(&custom, &reg)] {
             assert!(
@@ -2119,7 +2429,7 @@ mod tests {
     #[test]
     fn output_summary_says_the_result_size() {
         let s = Settings::default();
-        let line = |s: &Settings, source| s.output_summary(source).map(Result::unwrap);
+        let line = |s: &Settings, source| s.output_summary(source, Some(4)).map(Result::unwrap);
         let source = Some([1200, 800]);
         assert_eq!(line(&s, source).unwrap(), "1200×800 to 4800×3200");
         assert_eq!(line(&s, None).unwrap(), "Each image 4×");
@@ -2148,10 +2458,10 @@ mod tests {
             ..s
         };
         assert_eq!(
-            extending.output_summary(source),
-            extending.extend_summary(source)
+            extending.output_summary(source, Some(4)),
+            extending.extend_summary(source, Some(4))
         );
-        assert!(extending.output_summary(source).is_some());
+        assert!(extending.output_summary(source, Some(4)).is_some());
     }
 
     #[test]

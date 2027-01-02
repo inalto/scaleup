@@ -108,6 +108,10 @@ fn status_text(ui: &mut egui::Ui, st: &AppState, log_open: &mut bool, eta: Optio
     if let (Status::Running { .. }, Some(eta)) = (&st.status, eta) {
         line = format!("{line} · {eta}");
     }
+    // Last, so that the time left is not what a narrow window cuts.
+    if let (Status::Running { .. }, Some(size)) = (&st.status, &st.run_size) {
+        line = format!("{line} · {size}");
+    }
     let label = |text: egui::RichText| {
         egui::Label::new(text)
             .truncate()

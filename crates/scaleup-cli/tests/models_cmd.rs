@@ -54,7 +54,18 @@ fn models_list_table() {
     let text = String::from_utf8(out.get_output().stdout.clone()).unwrap();
     let mut lines = text.lines();
     let head: Vec<_> = lines.next().unwrap().split_whitespace().collect();
-    assert_eq!(head, ["ID", "SCALE", "LICENSE", "COMMERCIAL", "DOWNLOADED"]);
+    assert_eq!(
+        head,
+        [
+            "ID",
+            "SCALE",
+            "LICENSE",
+            "COMMERCIAL",
+            "DOWNLOADED",
+            "GOOD",
+            "FOR"
+        ]
+    );
     let ids = manifest_ids(false);
     let rows: Vec<_> = lines.collect();
     assert_eq!(rows.len(), ids.len());
@@ -125,7 +136,7 @@ fn models_list_of_inpainters_says_what_each_is_good_for() {
             .unwrap_or_else(|| panic!("{id} not listed"));
         assert_eq!(&row[at..], line, "{id}");
     }
-    // With both kinds the line follows KIND; upscalers have none.
+    // With both kinds the line follows KIND, for upscalers too.
     let out = scaleup()
         .env("SCALEUP_MODELS_DIR", dir.path())
         .args(["models", "list", "--kind", "all"])
@@ -139,7 +150,10 @@ fn models_list_of_inpainters_says_what_each_is_good_for() {
         .lines()
         .find(|r| r.starts_with("realesrgan-x4plus "))
         .unwrap();
-    assert!(upscaler.trim_end().ends_with("upscale"), "{upscaler}");
+    assert!(
+        upscaler.ends_with("Photos, scans and screenshots: best general quality. Slow on the CPU."),
+        "{upscaler}"
+    );
 }
 
 #[test]

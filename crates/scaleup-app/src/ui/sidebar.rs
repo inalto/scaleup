@@ -6,7 +6,7 @@ use eframe::egui;
 use scaleup_core::registry::SOURCE_HUB;
 use scaleup_core::{DeviceInfo, DeviceKind, Fill, ModelEntry, ModelKind, Registry};
 
-use crate::state::{AppState, ExtendMode, FillChoice, Mode, Settings, TrySeveral};
+use crate::state::{AppState, ExtendMode, FillChoice, Mode, Settings, SizeChoice, TrySeveral};
 use crate::ui::theme;
 
 /// What the user asked for this frame.
@@ -94,6 +94,14 @@ fn model_row(
     .inner
 }
 
+/// A [`model_row`] that says on hover what the upscaler is good for, when the catalogue knows.
+fn upscaler_row(ui: &mut egui::Ui, selected: &mut String, entry: &ModelEntry, registry: &Registry) {
+    let name = model_row(ui, selected, entry, registry);
+    if !entry.good_for.is_empty() {
+        name.on_hover_text(&entry.good_for);
+    }
+}
+
 /// `4× · MIT · 5 MB`: the size only while the model is not downloaded, no scale for a fill.
 fn model_detail(e: &ModelEntry, downloaded: bool) -> String {
     let mut parts = Vec::new();
@@ -177,7 +185,7 @@ fn model_picker(
             let [free, nc_models, hub] = groups(entries);
             ui.weak("Free for any use");
             for e in free {
-                model_row(ui, &mut s.model_id, e, registry);
+                upscaler_row(ui, &mut s.model_id, e, registry);
             }
             ui.separator();
             let nc = egui::CollapsingHeader::new("Non-commercial")
@@ -185,7 +193,7 @@ fn model_picker(
                 .show(ui, |ui| {
                     ui.weak("These licenses forbid commercial use of the results.");
                     for e in nc_models {
-                        model_row(ui, &mut s.model_id, e, registry);
+                        upscaler_row(ui, &mut s.model_id, e, registry);
                     }
                 });
             if nc.header_response.clicked() {
@@ -195,16 +203,14 @@ fn model_picker(
                 ui.separator();
                 ui.weak("From OpenModelDB");
                 for e in hub {
-                    model_row(ui, &mut s.model_id, e, registry);
+                    upscaler_row(ui, &mut s.model_id, e, registry);
                 }
             }
         })
         .response
         .labelled_by(title.id);
-    if let Some(e) = entries.iter().find(|e| e.id == s.model_id)
-        && !registry.is_downloaded(&e.id)
-    {
-        ui.weak(download_note(e));
+    if let Some(e) = entries.iter().find(|e| e.id == s.model_id) {
+        model_notes(ui, e, registry);
     }
     ui.horizontal_wrapped(|ui| {
         if theme::link_button(ui, "Browse OpenModelDB…").clicked() {
@@ -232,49 +238,91 @@ fn model_picker(
     }
 }
 
-/// The one "Size" row: a scale, a width of your own, or no upscaling at all.
-fn size_row(ui: &mut egui::Ui, s: &mut Settings) {
-    fn chip(ui: &mut egui::Ui, on: bool, text: &str) -> egui::Response {
-        ui.add(egui::Button::selectable(on, text).frame_when_inactive(true))
+/// The "Size" row: a scale, the model's own, a width or a height of your own, or no upscaling at
+/// all. Two lines of chips, as one does not hold them. `model` is the scale of the selected model,
+/// when known.
+fn size_row(ui: &mut egui::Ui, s: &mut Settings, model: Option<u32>) {
+    fn chip(ui: &mut egui::Ui, s: &mut Settings, size: SizeChoice, text: &str) -> egui::Response {
+        let on = s.size_choice() == size;
+        let resp = ui.add(egui::Button::selectable(on, text).frame_when_inactive(true));
+        if resp.clicked() {
+            s.set_size(size);
+        }
+        resp
     }
     let label = ui
-        .horizontal(|ui| {
+        .horizontal_top(|ui| {
             let label = row_label(ui, "Size");
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for v in [2, 3, 4] {
-                    let on = !s.use_width && s.scale == Some(v);
-                    if chip(ui, on, &format!("{v}×")).clicked() {
-                        s.use_width = false;
-                        s.scale = Some(v);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                ui.horizontal(|ui| {
+                    for v in [2, 3, 4] {
+                        chip(ui, s, SizeChoice::Scale(v), &format!("{v}×"));
                     }
-                }
-                if chip(ui, s.use_width, "Width").clicked() {
-                    s.use_width = true;
-                }
-                let on = !s.use_width && s.scale.is_none();
-                if chip(ui, on, "None")
-                    .on_hover_text("Only extend the canvas: nothing is upscaled.")
-                    .clicked()
-                {
-                    s.use_width = false;
-                    s.scale = None;
-                }
+                    let own = chip(ui, s, SizeChoice::Model, "Model").on_hover_text(
+                        "Keep the size the model produces: 4× with a 4× model, the size of the \
+                         image (1×) with a clean-up model.",
+                    );
+                    // "Model" alone is the name of the model list.
+                    ui.ctx()
+                        .accesskit_node_builder(own.id, |node| node.set_label(MODEL_SCALE));
+                });
+                ui.horizontal(|ui| {
+                    let (width, height) = (s.width, s.height);
+                    chip(ui, s, SizeChoice::Width(width), "Width");
+                    chip(ui, s, SizeChoice::Height(height), "Height");
+                    chip(ui, s, SizeChoice::None, "None")
+                        .on_hover_text("Only extend the canvas: nothing is upscaled.");
+                });
             });
             label
         })
         .inner;
-    if s.use_width {
+    let field = match s.size_choice() {
+        SizeChoice::Width(_) => Some((
+            &mut s.width,
+            "Output width, 16 to 32768 px. The height follows the image.",
+        )),
+        SizeChoice::Height(_) => Some((
+            &mut s.height,
+            "Output height, 16 to 32768 px. The width follows the image.",
+        )),
+        _ => None,
+    };
+    if let Some((value, hover)) = field {
         ui.horizontal(|ui| {
             ui.add_space(LABEL_WIDTH + ui.spacing().item_spacing.x);
-            let width = egui::DragValue::new(&mut s.width)
-                .range(16..=32768)
-                .suffix(" px");
-            ui.add(width)
-                .labelled_by(label.id)
-                .on_hover_text("Output width, 16 to 32768 px. The height follows the image.");
+            let value = egui::DragValue::new(value).range(16..=32768).suffix(" px");
+            ui.add(value).labelled_by(label.id).on_hover_text(hover);
         });
     }
+    let own_size = matches!(s.size_choice(), SizeChoice::Model | SizeChoice::None);
+    if model == Some(1) && !own_size {
+        ui.weak(ONE_X_NOTE);
+    }
+}
+
+/// The name of the "Model" chip for screen readers.
+const MODEL_SCALE: &str = "Model scale";
+
+/// Under the Size row, for a clean-up model with another size than its own.
+const ONE_X_NOTE: &str = "This 1× model does not enlarge: its result is only resampled to this \
+                          size. Choose Model to keep the size of the image.";
+
+/// The "Sharpen" row. Sharpening is part of the upscaling: an extension alone is not sharpened.
+fn sharpen_row(ui: &mut egui::Ui, s: &mut Settings) {
+    ui.horizontal(|ui| {
+        let label = row_label(ui, "Sharpen");
+        let enabled = s.upscales();
+        let slider = egui::Slider::new(&mut s.sharpen, 0..=100);
+        ui.add_enabled(enabled, slider)
+            .labelled_by(label.id)
+            .on_hover_text(
+                "Sharpens the finished image. 0 is off; high values can leave bright or dark \
+                 edges around details.",
+            )
+            .on_disabled_hover_text("Only an upscaled image is sharpened.");
+    });
 }
 
 /// Whether `input` is a pasted image: a `scaleup-paste-*` file lying in the temp folder.
@@ -324,10 +372,12 @@ fn save_to(ui: &mut egui::Ui, st: &mut AppState) {
     }
 }
 
-fn output_options(ui: &mut egui::Ui, st: &mut AppState) {
+fn output_options(ui: &mut egui::Ui, st: &mut AppState, registry: &Registry) {
     theme::section(ui, "Output");
     let s = &mut st.settings;
-    size_row(ui, s);
+    let model = s.model_scale(registry);
+    size_row(ui, s, model);
+    sharpen_row(ui, s);
     ui.horizontal(|ui| {
         let label = row_label(ui, "Format");
         egui::ComboBox::from_id_salt("format")
@@ -720,7 +770,7 @@ fn extend_section(
         out,
     );
     // The sizes are on the status line above the Start button; what is wrong also shows here.
-    if let Some(Err(e)) = s.extend_summary(source) {
+    if let Some(Err(e)) = s.extend_summary(source, None) {
         ui.colored_label(ui.visuals().error_fg_color, e);
     }
 }
@@ -742,12 +792,17 @@ fn inpainter_picker(ui: &mut egui::Ui, selected: &mut String, registry: &Registr
             .labelled_by(label.id);
     });
     if let Some(e) = entry {
-        if !e.good_for.is_empty() {
-            ui.weak(&e.good_for);
-        }
-        if !registry.is_downloaded(&e.id) {
-            ui.weak(download_note(e));
-        }
+        model_notes(ui, e, registry);
+    }
+}
+
+/// Under a model picker: what the selected model is good for, and the download it still needs.
+fn model_notes(ui: &mut egui::Ui, e: &ModelEntry, registry: &Registry) {
+    if !e.good_for.is_empty() {
+        ui.weak(&e.good_for);
+    }
+    if !registry.is_downloaded(&e.id) {
+        ui.weak(download_note(e));
     }
 }
 
@@ -857,17 +912,20 @@ const NOTHING_OPEN: &str = "Open an image or a folder first";
 enum Note {
     /// Why Start cannot be pressed, the run in progress, or what it will make.
     Plain(String),
+    /// What the run will make, and the sentence that explains it, for the hover.
+    Explained(String, String),
     Error(String),
 }
 
 /// What the line above the Start button says: the run's progress, else why Start cannot be
-/// pressed, else the size and format of the result.
-fn note(st: &AppState, invalid: Option<&str>) -> Note {
+/// pressed, else the size and format of the result, and whether it is resampled to that size.
+/// `model` is the scale of the selected model, when known.
+fn note(st: &AppState, invalid: Option<&str>, model: Option<u32>) -> Note {
     if st.status.is_running() {
         return Note::Plain(st.status_line());
     }
     let s = &st.settings;
-    let summary = s.output_summary(st.source_size);
+    let summary = s.output_summary(st.source_size, model);
     // A summary that cannot be made is worth more than "open an image".
     if let Some(Err(e)) = &summary {
         return Note::Error(invalid.map_or_else(|| e.clone(), str::to_owned));
@@ -883,7 +941,11 @@ fn note(st: &AppState, invalid: Option<&str>) -> Note {
     let unsized_image =
         matches!(st.mode, Some(Mode::Single(_))) && st.source_size.is_none() && !s.extend_enabled;
     match summary {
-        Some(Ok(size)) if !unsized_image => Note::Plain(format!("{size} · {format}")),
+        // The note comes last: it is the part the hover repeats when the line is cut.
+        Some(Ok(size)) if !unsized_image => match s.resample_note(st.source_size, model) {
+            Some((note, why)) => Note::Explained(format!("{size} · {format} · {note}"), why),
+            None => Note::Plain(format!("{size} · {format}")),
+        },
         _ => Note::Plain(format.into()),
     }
 }
@@ -897,11 +959,17 @@ fn actions(ui: &mut egui::Ui, st: &AppState, registry: &Registry, out: &mut Side
     let invalid = st.settings.start_blocker(st.source_size);
     ui.add_space(8.0);
     // One line, always there, so the button never moves.
-    let text = match note(st, invalid.as_deref()) {
-        Note::Plain(text) => egui::RichText::new(text).weak(),
-        Note::Error(text) => egui::RichText::new(text).color(ui.visuals().error_fg_color),
+    let model = st.settings.model_scale(registry);
+    let line = |text: egui::RichText| egui::Label::new(text).truncate();
+    match note(st, invalid.as_deref(), model) {
+        Note::Plain(text) => ui.add(line(egui::RichText::new(text).weak())),
+        Note::Explained(text, why) => ui
+            .add(line(egui::RichText::new(&text).weak()).show_tooltip_when_elided(false))
+            .on_hover_text(format!("{text}\n{why}")),
+        Note::Error(text) => ui.add(line(
+            egui::RichText::new(text).color(ui.visuals().error_fg_color),
+        )),
     };
-    ui.add(egui::Label::new(text).truncate());
     let size = egui::vec2(ui.available_width(), 40.0);
     if st.status.is_running() {
         let text = match st.overall_progress() {
@@ -1000,7 +1068,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState, registry: &Registry) -> Sideba
                 ui.add_space(SECTION_GAP);
                 model_picker(ui, st, registry, &entries, &mut out);
                 ui.add_space(SECTION_GAP);
-                output_options(ui, st);
+                output_options(ui, st, registry);
                 ui.add_space(SECTION_GAP);
                 ui.separator();
                 extend_section(ui, st, registry, &mut out);
@@ -1520,8 +1588,8 @@ mod tests {
 
     #[test]
     fn the_size_line_of_a_folder_and_of_an_image_not_yet_read() {
-        let line = |st: &AppState| match note(st, None) {
-            Note::Plain(text) | Note::Error(text) => text,
+        let line = |st: &AppState| match note(st, None, Some(4)) {
+            Note::Plain(text) | Note::Explained(text, _) | Note::Error(text) => text,
         };
         let mut st = opened(Settings::default());
         st.source_size = None;
@@ -1575,6 +1643,151 @@ mod tests {
         harness.get_by_label("None").click();
         harness.run_steps(2);
         assert_eq!(size(&harness), (false, None));
+        harness.get_by_label("Height").click();
+        harness.run_steps(2);
+        let choice = |h: &Sidebar| h.state().0.settings.size_choice();
+        assert_eq!(choice(&harness), SizeChoice::Height(1080));
+        assert_eq!(field(&harness), Role::SpinButton);
+        let value = harness
+            .get_by_label("Size")
+            .accesskit_node()
+            .numeric_value();
+        assert_eq!(value, Some(1080.0));
+        harness.get_by_label(MODEL_SCALE).click();
+        harness.run_steps(2);
+        assert_eq!(choice(&harness), SizeChoice::Model);
+        assert_eq!(field(&harness), Role::Label);
+        harness.check_accessibility();
+    }
+
+    /// Every chip is inside the sidebar, and the two lines do not run into each other.
+    #[test]
+    fn the_size_chips_fit_the_sidebar() {
+        let harness = sidebar(opened(Settings::default()));
+        let rect = |name: &str| harness.get_by_label(name).rect();
+        let first = ["2×", "3×", "4×", MODEL_SCALE].map(rect);
+        let second = ["Width", "Height", "None"].map(rect);
+        for line in [&first[..], &second[..]] {
+            for pair in line.windows(2) {
+                assert!(pair[0].right() < pair[1].left(), "{line:?}");
+                assert_eq!(pair[0].top(), pair[1].top(), "{line:?}");
+            }
+            assert!(line.last().unwrap().right() <= 320.0, "{line:?}");
+        }
+        assert_eq!(first[0].left(), second[0].left());
+        assert!(first[0].bottom() < second[0].top());
+    }
+
+    /// A window on a catalogue with one 1× and one 4× model.
+    fn with_clean_up_model(settings: Settings) -> Sidebar {
+        let mut entries = vec![
+            Registry::with_dir(PathBuf::from("none"))
+                .get("realesr-general-x4v3")
+                .unwrap()
+                .clone(),
+        ];
+        let clean = ModelEntry {
+            id: "dejpg".into(),
+            name: "DeJPG".into(),
+            scale: 1,
+            good_for: "Tests.".into(),
+            ..entries[0].clone()
+        };
+        entries.push(clean);
+        let mut harness = sidebar(opened(settings));
+        harness.state_mut().1 = Registry::from_entries(entries, PathBuf::from("none"));
+        harness.run_steps(2);
+        harness
+    }
+
+    #[test]
+    fn a_clean_up_model_says_that_another_size_is_resampled() {
+        let mut harness = with_clean_up_model(Settings {
+            model_id: "dejpg".into(),
+            ..Settings::default()
+        });
+        harness.get_by_label(ONE_X_NOTE);
+        harness.get_by_label("100×50 to 400×200 · PNG · model 1×, resampled");
+        // Its own scale: the size of the image, and nothing to explain.
+        harness.get_by_label(MODEL_SCALE).click();
+        harness.run_steps(2);
+        assert!(harness.query_by_label(ONE_X_NOTE).is_none());
+        harness.get_by_label("100×50 to 100×50 · PNG");
+        // A 4× model at 2× is resampled too, which is no reason for a warning.
+        let s = &mut harness.state_mut().0.settings;
+        s.model_id = "realesr-general-x4v3".into();
+        s.set_size(SizeChoice::Scale(2));
+        harness.run_steps(2);
+        assert!(harness.query_by_label(ONE_X_NOTE).is_none());
+        harness.get_by_label("100×50 to 200×100 · PNG · model 4×, resampled");
+    }
+
+    /// The line is cut, not wrapped: the button under it never moves.
+    #[test]
+    fn a_long_size_line_stays_one_line() {
+        let mut harness = with_clean_up_model(Settings::default());
+        let top = |h: &Sidebar| h.get_by_label("Download and upscale").rect().top();
+        let before = top(&harness);
+        harness.state_mut().0.source_size = Some([12000, 9000]);
+        harness
+            .state_mut()
+            .0
+            .settings
+            .set_size(SizeChoice::Scale(2));
+        harness.run_steps(2);
+        let line = "12000×9000 to 24000×18000 · PNG · model 4×, resampled";
+        assert!(harness.get_by_label(line).rect().right() <= 320.0);
+        assert_eq!(top(&harness), before);
+        // The hover has all of it, and the sizes.
+        harness.get_by_label(line).hover();
+        harness.run_steps(60);
+        harness.get_by_label_contains("The model produces 4× (48000×36000)");
+    }
+
+    #[test]
+    fn the_sharpen_slider_is_named_and_off_without_an_upscale() {
+        let mut harness = sidebar(opened(Settings {
+            sharpen: 40,
+            ..Settings::default()
+        }));
+        let slider = |h: &Sidebar| {
+            let all: Vec<_> = h.get_all_by_label("Sharpen").collect();
+            let node = all
+                .iter()
+                .map(|n| n.accesskit_node())
+                .find(|n| n.role() == Role::Slider)
+                .expect("a slider");
+            (node.numeric_value(), node.is_disabled())
+        };
+        assert_eq!(slider(&harness), (Some(40.0), false));
+        harness.state_mut().0.settings.set_size(SizeChoice::None);
+        harness.run_steps(2);
+        assert_eq!(slider(&harness), (Some(40.0), true));
+        harness.check_accessibility();
+    }
+
+    #[test]
+    fn the_picker_says_what_the_model_is_good_for() {
+        let mut harness = sidebar(opened(Settings::default()));
+        let line = |h: &Sidebar, id: &str| h.state().1.get(id).unwrap().good_for.clone();
+        let fast = line(&harness, "realesr-general-x4v3");
+        harness.get_by_label(&fast);
+        let x4 = line(&harness, "realesrgan-x4plus");
+        assert!(harness.query_by_label(&x4).is_none());
+        // In the open list, on hover.
+        let combo = harness
+            .get_all_by_label("Model")
+            .find(|n| n.accesskit_node().role() == Role::ComboBox)
+            .unwrap();
+        combo.click();
+        harness.run_steps(3);
+        harness.get_by_label("Real-ESRGAN x4plus").hover();
+        harness.run_steps(60);
+        harness.get_by_label(&x4);
+        harness.get_by_label("Real-ESRGAN x4plus").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().0.settings.model_id, "realesrgan-x4plus");
+        assert!(harness.query_by_label(&fast).is_none());
     }
 
     #[test]

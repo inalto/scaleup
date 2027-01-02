@@ -53,7 +53,7 @@ inpainting model id for an AI fill: the name then carries it, as in `_ext_ai-lam
 - An inpainting entry in `models/manifest.json` may carry a `layout` object with three keys: `output` (`"0..1"`
   or `"0..255"`, the range of the model's output), `gpu` (`true` or `false`, whether the model runs on the GPU)
   and `max_context_factor` (a whole number, the largest context factor the model is run with). An absent key
-  takes the default of the layout the graph shows. Every inpainting entry also has a `good_for` line.
+  takes the default of the layout the graph shows. Every entry also has a `good_for` line.
 - WebP output is always lossless (pure-Rust encoder); `quality` applies to JPEG and PNG compression.
 - Tests run on CPU only; GPU checks are `#[ignore]`: `cargo test -p scaleup-core -- --ignored`.
 - `tests/fixtures/nearest2x.onnx` is regenerated with `python -I tools/make_test_model.py` (needs `onnx`).

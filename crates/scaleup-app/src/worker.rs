@@ -26,7 +26,7 @@ use scaleup_core::{
     load_image,
 };
 
-use crate::state::{FillChoice, Mode, Settings, Step, fill_title, step_label};
+use crate::state::{FillChoice, Mode, Settings, SizeChoice, Step, fill_title, step_label};
 use crate::thumbs;
 
 /// Where the OpenModelDB work of the worker gets its catalogue, files and Python.
@@ -269,8 +269,9 @@ pub fn spawn_with(registry: Registry, initial_gpu: &str, hub: HubConfig) -> Work
 }
 
 /// The files a run processes. Batch mode takes the supported images directly inside the folder,
-/// sorted, leaving out earlier results of this app.
-pub(crate) fn plan_jobs(mode: &Mode, s: &Settings) -> Vec<FileJob> {
+/// sorted, leaving out earlier results of this app. `model` is the scale of the upscaling model,
+/// which names the results when they keep the model's own size.
+pub(crate) fn plan_jobs(mode: &Mode, s: &Settings, model: Option<u32>) -> Vec<FileJob> {
     let inputs = match mode {
         Mode::Single(p) => vec![p.clone()],
         Mode::Batch(dir) => {
@@ -291,6 +292,7 @@ pub(crate) fn plan_jobs(mode: &Mode, s: &Settings) -> Vec<FileJob> {
     };
     let format = OutputFormat::parse(&s.format).unwrap_or(OutputFormat::Png);
     let opts = s.to_options();
+    let opts = model.map_or_else(|| opts.clone(), |scale| opts.for_naming(scale));
     // Extend only: no model, so none in the name either.
     let label = s.upscales().then_some(s.model_id.as_str());
     // `start` refuses settings whose fill cannot be read before it plans anything.
@@ -453,11 +455,13 @@ pub(crate) fn next_free_name(path: &Path) -> PathBuf {
 }
 
 /// The history step of a finished single-image `job`. `Err` when the input or the result cannot
-/// be measured: a step with no size would mislead the view.
+/// be measured: a step with no size would mislead the view. `model` is the scale of the upscaling
+/// model, when known.
 fn step_for(
     job: &FileJob,
     settings: &Settings,
     registry: &Registry,
+    model: Option<u32>,
 ) -> std::result::Result<Step, String> {
     let size = |p: &Path| {
         oriented_dimensions(p)
@@ -471,8 +475,25 @@ fn step_for(
         source_size: size(&job.input)?,
         result_size: size(&job.output)?,
         margins: job_margins(job),
-        label: step_label(settings, registry),
+        label: step_label(settings, registry, model),
     })
+}
+
+/// Ends the message of a refused download whose model has a PyTorch file to try instead.
+pub const PYTORCH_HINT: &str = ". Its PyTorch file may work: see the details of the model";
+
+/// Why a model of OpenModelDB was not installed, in the app's words: the core's advice on the
+/// PyTorch file names commands of the `scaleup` command line, the model browser has buttons.
+fn hub_error(e: ScaleUpError) -> String {
+    let text = match e {
+        // "model error:" before "'x' cannot run in ScaleUP" says nothing.
+        ScaleUpError::Model(why) => why,
+        other => other.to_string(),
+    };
+    match text.split_once(". Its PyTorch file ") {
+        Some((why, _)) => format!("{why}{PYTORCH_HINT}"),
+        None => text,
+    }
 }
 
 /// The worker's end of the UI channel; messages that cannot be acted on mid-run wait in `deferred`.
@@ -793,7 +814,7 @@ impl Worker {
                     failed: 0,
                 });
             }
-            Err(e) => self.emit(WorkerEvent::Error(e.to_string())),
+            Err(e) => self.emit(WorkerEvent::Error(hub_error(e))),
         }
     }
 
@@ -878,6 +899,32 @@ impl Worker {
         Ok(())
     }
 
+    /// The scale of the model `id`: what the loaded model says, else the catalogue. `None` for a
+    /// model file that is not loaded.
+    fn known_scale(&self, id: &str) -> Option<u32> {
+        match &self.model {
+            Some((loaded, model)) if loaded == id => Some(model.scale()),
+            _ => self.registry.get(id).map(|e| e.scale),
+        }
+    }
+
+    /// The scale to name the results with. Results that keep the size of a model file are named
+    /// after a scale only the file knows: then it is loaded here, before the jobs are planned.
+    fn naming_scale(
+        &mut self,
+        settings: &Settings,
+        place: Place,
+        cancel: &CancelToken,
+    ) -> Result<Option<u32>> {
+        let id = &settings.model_id;
+        if settings.size_choice() == SizeChoice::Model && self.known_scale(id).is_none() {
+            self.ensure_upscaler()?;
+            self.emit(place.progress(0.0, "Loading model"));
+            self.ensure_model(id, cancel)?;
+        }
+        Ok(self.known_scale(id))
+    }
+
     /// Makes `id` the loaded inpainting model, downloading it first if needed. Like the upscale
     /// model, the download reads the inbox so Stop aborts it; loading itself cannot be interrupted
     /// and takes many seconds for LaMa, so the status says what is happening.
@@ -923,12 +970,21 @@ impl Worker {
             self.emit(WorkerEvent::Error(why));
             return;
         }
-        let jobs = plan_jobs(mode, settings);
+        let cancel = CancelToken::new();
+        let first = Place {
+            file: 0,
+            files: 1,
+            prefix: "",
+        };
+        let scale = match self.naming_scale(settings, first, &cancel) {
+            Ok(scale) => scale,
+            Err(e) => return self.emit(WorkerEvent::Error(e.to_string())),
+        };
+        let jobs = plan_jobs(mode, settings, scale);
         if jobs.is_empty() {
             self.emit(WorkerEvent::Error("no supported images found".into()));
             return;
         }
-        let cancel = CancelToken::new();
         let files = jobs.len();
         let single = matches!(mode, Mode::Single(_));
         let (mut done, mut failed) = (0, 0);
@@ -1000,6 +1056,16 @@ impl Worker {
         }
         let cancel = CancelToken::new();
         let total = fills.len();
+        let first = Place {
+            file: 0,
+            files: 1,
+            prefix: "",
+        };
+        // Every fill is upscaled by the same model: one that cannot be loaded ends the queue.
+        let scale = match self.naming_scale(settings, first, &cancel) {
+            Ok(scale) => scale,
+            Err(e) => return self.emit(WorkerEvent::Error(e.to_string())),
+        };
         let (mut done, mut failed) = (0, 0);
         for (n, choice) in fills.iter().enumerate() {
             self.inbox.poll(&cancel);
@@ -1022,7 +1088,7 @@ impl Worker {
                 failed += 1;
                 continue;
             }
-            let job = plan_jobs(mode, &s).remove(0);
+            let job = plan_jobs(mode, &s, scale).remove(0);
             let prefix = format!("Fill {} of {total}: ", n + 1);
             let place = Place {
                 file: 0,
@@ -1133,7 +1199,8 @@ impl Worker {
         single: bool,
     ) -> std::result::Result<(), String> {
         let step = if single {
-            Some(Box::new(step_for(job, settings, &self.registry)?))
+            let scale = self.known_scale(&settings.model_id);
+            Some(Box::new(step_for(job, settings, &self.registry, scale)?))
         } else {
             None
         };
@@ -1222,6 +1289,11 @@ mod tests {
     use scaleup_core::ModelEntry;
     use std::io::{Read, Write};
     use std::time::Duration;
+
+    /// The jobs of settings whose size does not come from the model.
+    fn plan_jobs(mode: &Mode, s: &Settings) -> Vec<FileJob> {
+        super::plan_jobs(mode, s, None)
+    }
 
     fn fixture() -> String {
         format!(
@@ -1428,6 +1500,98 @@ mod tests {
             jobs[0].output.file_name().unwrap().to_str().unwrap(),
             "a_scaleup_2x_nearest2x.png"
         );
+    }
+
+    #[test]
+    fn results_of_the_models_own_size_are_named_by_its_real_scale() {
+        let name = |s: &Settings, scale| {
+            let jobs = super::plan_jobs(&Mode::Single("a.png".into()), s, scale);
+            let output = &jobs[0].output;
+            output.file_name().unwrap().to_str().unwrap().to_string()
+        };
+        // An id that does not say its scale reads as 4× without it.
+        let mut s = Settings {
+            model_id: "dejpg".into(),
+            ..Settings::default()
+        };
+        s.set_size(SizeChoice::Model);
+        assert_eq!(name(&s, Some(1)), "a_scaleup_1x_dejpg.png");
+        assert_eq!(name(&s, Some(2)), "a_scaleup_2x_dejpg.png");
+        // A size asked for is the one named.
+        s.set_size(SizeChoice::Scale(3));
+        assert_eq!(name(&s, Some(1)), "a_scaleup_3x_dejpg.png");
+        s.set_size(SizeChoice::Width(640));
+        assert_eq!(name(&s, Some(1)), "a_scaleup_640px_dejpg.png");
+        s.set_size(SizeChoice::Height(480));
+        assert_eq!(name(&s, Some(1)), "a_scaleup_h480px_dejpg.png");
+        s.extend_enabled = true;
+        s.extend_fill = "mirror".into();
+        s.set_size(SizeChoice::None);
+        assert_eq!(name(&s, Some(1)), "a_scaleup_ext_mirror.png");
+    }
+
+    /// A model file whose name does not say its scale: the run asks the model, and names, sizes
+    /// and labels the result with it.
+    #[test]
+    fn the_models_own_scale_of_a_file_comes_from_the_file() {
+        let d = tempfile::tempdir().unwrap();
+        let input = d.path().join("a.png");
+        write_png(&input, 10);
+        let file = d.path().join("plain.onnx");
+        std::fs::copy(fixture(), &file).unwrap();
+        let h = cpu_worker(d.path());
+        let mut s = settings(d.path());
+        s.model_id = file.to_string_lossy().into_owned();
+        s.set_size(SizeChoice::Model);
+        let evs = run_single(&h, &input, s.clone());
+        let [step] = steps(&evs)[..] else {
+            panic!("{evs:?}")
+        };
+        assert_eq!(step.result_size, [20, 20]);
+        assert_eq!(step.label, "Upscale 2× · plain");
+        assert_eq!(step.output.file_name().unwrap(), "a_scaleup_2x_plain.png");
+        // A height, and sharpening, on the model now loaded.
+        s.set_size(SizeChoice::Height(15));
+        s.sharpen = 80;
+        let evs = run_single(&h, &input, s.clone());
+        let [step] = steps(&evs)[..] else {
+            panic!("{evs:?}")
+        };
+        assert_eq!(step.result_size, [15, 15]);
+        assert_eq!(step.label, "Upscale 15 px high · plain · sharpen 80");
+        // A file that cannot be loaded is one error.
+        s.model_id = d.path().join("gone.onnx").to_string_lossy().into_owned();
+        s.set_size(SizeChoice::Model);
+        let evs = run_single(&h, &input, s);
+        assert!(matches!(evs.last(), Some(WorkerEvent::Error(_))), "{evs:?}");
+    }
+
+    #[test]
+    fn sharpening_changes_the_pixels_of_the_result() {
+        let d = tempfile::tempdir().unwrap();
+        let input = d.path().join("a.png");
+        image::RgbaImage::from_fn(12, 12, |x, _| {
+            let v = if x < 6 { 70 } else { 180 };
+            image::Rgba([v, v, v, 255])
+        })
+        .save(&input)
+        .unwrap();
+        let h = cpu_worker(d.path());
+        let pixels = |sharpen| {
+            let s = Settings {
+                sharpen,
+                ..settings(d.path())
+            };
+            let evs = run_single(&h, &input, s);
+            let [step] = steps(&evs)[..] else {
+                panic!("{evs:?}")
+            };
+            image::open(&step.output).unwrap().into_rgba8()
+        };
+        let plain = pixels(0);
+        let sharp = pixels(70);
+        assert_eq!(plain.dimensions(), sharp.dimensions());
+        assert_ne!(plain, sharp);
     }
 
     #[test]
@@ -1665,10 +1829,10 @@ mod tests {
         let mut job = plan_jobs(&Mode::Single(input.clone()), &settings(d.path())).remove(0);
         let reg = Registry::with_dir(d.path().join("models"));
         job.output = output;
-        let e = step_for(&job, &settings(d.path()), &reg).unwrap_err();
+        let e = step_for(&job, &settings(d.path()), &reg, None).unwrap_err();
         assert!(e.contains("out.png"), "{e}");
         job.output = input;
-        assert!(step_for(&job, &settings(d.path()), &reg).is_ok());
+        assert!(step_for(&job, &settings(d.path()), &reg, None).is_ok());
     }
 
     /// Serves HTTP 500 to every request on a loopback port.
@@ -1784,6 +1948,9 @@ mod tests {
     }
 
     const DIRECT_URL: &str = "https://github.com/t/t/releases/download/v1/test-direct.onnx";
+    const REFUSED_URL: &str = "https://github.com/t/t/releases/download/v1/test-refused.onnx";
+    /// Of `inpaint_mean_lama.onnx`, which has two inputs: no upscaler.
+    const TWO_INPUTS_SHA: &str = "7e7b7694bff0ff430c46d1ed401ef26c4e194ade36e825a1d0c828fb01ff1093";
     const THUMB_URL: &str = "https://openmodeldb.info/thumbs/lr.png";
     const NEAREST_SHA: &str = "5ab9a633273dd61a59a49a289c33e15da8f3f4d8e0bb81d068b562e54964a0ff";
 
@@ -1796,13 +1963,28 @@ mod tests {
                 "inputChannels": 3, "outputChannels": 3, "resources": [{resource}]{extra}}}"#
             )
         };
-        let res = |platform: &str, kind: &str, url: &str| {
+        let hashed = |platform: &str, kind: &str, url: &str, sha: &str| {
             format!(
-                r#"{{"platform": "{platform}", "type": "{kind}", "sha256": "{NEAREST_SHA}", "urls": ["{url}"]}}"#
+                r#"{{"platform": "{platform}", "type": "{kind}", "sha256": "{sha}", "urls": ["{url}"]}}"#
             )
         };
+        let res = |platform: &str, kind: &str, url: &str| hashed(platform, kind, url, NEAREST_SHA);
         let json = format!(
-            "{{{}, {}, {}}}",
+            "{{{}, {}, {}, {}}}",
+            card(
+                "test-refused",
+                "dat",
+                &[
+                    hashed("onnx", "onnx", REFUSED_URL, TWO_INPUTS_SHA),
+                    res(
+                        "pytorch",
+                        "pth",
+                        "https://github.com/t/t/releases/download/v1/r.pth"
+                    ),
+                ]
+                .join(", "),
+                ""
+            ),
             card(
                 "test-direct",
                 "compact",
@@ -1935,6 +2117,38 @@ mod tests {
             Some(&WorkerEvent::AllDone { done: 1, failed: 0 }),
             "{evs:?}"
         );
+    }
+
+    /// The core refuses a file that cannot run; the message says why, in the app's words.
+    #[test]
+    fn hub_install_of_a_model_that_cannot_run_says_why() {
+        let d = tempfile::tempdir().unwrap();
+        let two_inputs = Path::new(&fixture()).with_file_name("inpaint_mean_lama.onnx");
+        let http = Arc::new(MapHttp {
+            bodies: [(REFUSED_URL.to_owned(), std::fs::read(two_inputs).unwrap())].into(),
+            ..MapHttp::default()
+        });
+        let h = hub_worker(d.path(), http, None);
+        h.tx.send(UiMsg::HubInstall("test-refused".into())).unwrap();
+        let evs = until_hub(&h);
+        let Some(WorkerEvent::Error(e)) = evs.last() else {
+            panic!("{evs:?}")
+        };
+        assert_eq!(
+            e,
+            &format!(
+                "'test-refused' cannot run in ScaleUP: it needs 2 inputs, and only single-image \
+                 models work{PYTORCH_HINT}"
+            )
+        );
+    }
+
+    #[test]
+    fn hub_errors_without_a_hint_are_kept_whole() {
+        let why = "'x' cannot run in ScaleUP: its input has a fixed batch size of 4";
+        assert_eq!(hub_error(ScaleUpError::Model(why.into())), why);
+        let e = hub_error(ScaleUpError::Download("m.onnx: this is a web page".into()));
+        assert_eq!(e, "download failed: m.onnx: this is a web page");
     }
 
     #[test]

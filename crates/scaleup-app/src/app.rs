@@ -54,6 +54,8 @@ struct RunClock {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Numbers {
     width: u32,
+    height: u32,
+    sharpen: u8,
     quality: u8,
     sides: [f32; 4],
     aspect: (u32, u32),
@@ -63,6 +65,8 @@ impl Numbers {
     fn of(s: &Settings) -> Self {
         Self {
             width: s.width,
+            height: s.height,
+            sharpen: s.sharpen,
             quality: s.quality,
             sides: [s.extend_left, s.extend_top, s.extend_right, s.extend_bottom],
             aspect: s.extend_aspect,
@@ -71,6 +75,8 @@ impl Numbers {
 
     fn put_back(self, s: &mut Settings) {
         s.width = self.width;
+        s.height = self.height;
+        s.sharpen = self.sharpen;
         s.quality = self.quality;
         [s.extend_left, s.extend_top, s.extend_right, s.extend_bottom] = self.sides;
         s.extend_aspect = self.aspect;
@@ -309,7 +315,7 @@ impl App {
             self.notify_error(why);
             return;
         }
-        self.begin_run();
+        self.begin_run(&settings);
         self.clock.extends_first = settings.extend_enabled && settings.upscales();
         self.send(UiMsg::Start {
             mode,
@@ -334,7 +340,7 @@ impl App {
             self.notify_error(why);
             return;
         }
-        self.begin_run();
+        self.begin_run(&self.state.settings.clone());
         self.state.fill_queue = true;
         self.send(UiMsg::StartFills {
             mode,
@@ -343,8 +349,13 @@ impl App {
         });
     }
 
-    /// What a run does to the window the moment it starts.
-    fn begin_run(&mut self) {
+    /// What a run of `settings` does to the window the moment it starts.
+    fn begin_run(&mut self, settings: &Settings) {
+        let model = settings.model_scale(&self.registry);
+        self.state.run_size = self
+            .state
+            .source_size
+            .and_then(|_| self.state.size_line(settings, model)?.ok());
         self.state.status = Status::Running {
             file: 0,
             files: 1,
@@ -438,6 +449,8 @@ impl App {
                 self.reload_registry();
             }
             WorkerEvent::HubCatalogFailed(_) => self.hub_dialog.on_catalog_failed(),
+            WorkerEvent::Error(ref why) => self.hub_dialog.on_failed(why),
+            WorkerEvent::Stopped { .. } => self.hub_dialog.on_stopped(),
             _ => {}
         }
         if let Some(mut toast) = apply_event(&mut self.state, ev) {
@@ -585,6 +598,12 @@ impl App {
             percent: 0.0,
             phase: phase.into(),
         };
+        match &action {
+            HubAction::Install(id) | HubAction::Convert(id) | HubAction::Import { id, .. } => {
+                self.hub_dialog.on_begun(id);
+            }
+            _ => {}
+        }
         match action {
             HubAction::Refresh { force } => self.send(UiMsg::HubRefresh { force }),
             HubAction::Install(id) => {
@@ -1299,6 +1318,69 @@ mod tests {
         for (i, s) in steps.iter().enumerate() {
             harness.get_by_label(&history::step_name(i, s));
         }
+    }
+
+    /// A download the core refuses is told in the toast, the log and the status line, whole.
+    #[test]
+    fn a_refused_download_says_why_everywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size([900.0, 600.0])
+            .build_ui_state(|ui, app: &mut App| app.frame(ui), app(dir.path()));
+        let why = format!(
+            "'4x-Some-Model' cannot run in ScaleUP: its input size is fixed (height 256, width \
+             256), and tiles need any size{}",
+            worker::PYTORCH_HINT
+        );
+        let ctx = harness.ctx.clone();
+        let app = harness.state_mut();
+        app.log_open = true;
+        app.hub_dialog.on_begun("4x-Some-Model");
+        app.handle_event(&ctx, WorkerEvent::Error(why.clone()));
+        assert_eq!(app.toasts.texts(), [why.as_str()]);
+        assert_eq!(app.state.log, std::slice::from_ref(&why));
+        assert_eq!(app.state.status, Status::Error(why.clone()));
+        for _ in 0..3 {
+            harness.step();
+        }
+        // The toast, the log and the status line. The toast wraps, and is inside the window.
+        let rects: Vec<_> = harness.get_all_by_label(&why).map(|n| n.rect()).collect();
+        assert_eq!(rects.len(), 3, "{rects:?}");
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+        assert!(
+            rects
+                .iter()
+                .any(|r| r.height() > 40.0 && r.width() <= 311.0 && window.contains_rect(*r)),
+            "{rects:?}"
+        );
+    }
+
+    /// The status line of a run says the sizes, until the run ends.
+    #[test]
+    fn a_run_says_the_size_it_makes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(dir.path());
+        let settings = Settings {
+            scale: Some(2),
+            ..Settings::default()
+        };
+        app.state.mode = Some(Mode::Single(PathBuf::from("a.png")));
+        app.state.source_size = Some([100, 50]);
+        app.begin_run(&settings);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size([1200.0, 800.0])
+            .build_ui_state(|ui, app: &mut App| app.frame(ui), app);
+        harness.step();
+        harness.get_by_label("Starting · 100×50 to 200×100 · model 4×, resampled");
+        let ctx = harness.ctx.clone();
+        let app = harness.state_mut();
+        app.handle_event(&ctx, WorkerEvent::AllDone { done: 0, failed: 1 });
+        assert_eq!(app.state.run_size, None);
+        // A folder has no one size to say.
+        app.state.mode = Some(Mode::Batch(PathBuf::from("dir")));
+        app.state.source_size = None;
+        app.begin_run(&settings);
+        assert_eq!(app.state.run_size, None);
     }
 
     /// A window on a 16×16 photo with a 4 px extension filled by LaMa, the three fixture
@@ -2772,6 +2854,21 @@ mod tests {
                 a.state.status = Status::Done(PathBuf::from(r"C:\out\harbour at night_4x.png"));
                 a.toasts
                     .push(Toast::success("Saved harbour at night_4x.png"));
+            });
+            let mut size = Settings {
+                sharpen: 25,
+                ..Settings::default()
+            };
+            size.set_size(crate::state::SizeChoice::Scale(2));
+            let sized = app_with(dir.path(), size.clone());
+            render(sized, big, theme, &format!("size-{t}"), |a, c| {
+                with_images(a, c, false);
+            });
+            size.set_size(crate::state::SizeChoice::Height(1080));
+            let sized = app_with(dir.path(), size);
+            let window = [900.0, 600.0];
+            render(sized, window, theme, &format!("size-height-{t}"), |a, c| {
+                with_images(a, c, false);
             });
             let extend = Settings {
                 extend_enabled: true,

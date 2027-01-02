@@ -146,8 +146,8 @@ pub struct ModelEntry {
     /// Upscaler (the default when the manifest does not say) or inpainter.
     #[serde(default)]
     pub kind: ModelKind,
-    /// One line for people choosing a model: what it does well and where it fails. Empty when the
-    /// catalogue has none (upscalers so far).
+    /// One line for people choosing a model: what it does well and where it fails. Every entry of the
+    /// built-in catalogue has one; empty for imported models and those of OpenModelDB.
     #[serde(default)]
     pub good_for: String,
     /// Conventions of an inpainting model that its graph does not show. Ignored for upscalers.
@@ -1069,7 +1069,7 @@ mod tests {
     }
 
     #[test]
-    fn every_inpainting_model_says_what_it_is_good_for() {
+    fn every_catalogue_model_says_what_it_is_good_for() {
         let dir = tempfile::tempdir().unwrap();
         let reg = Registry::with_dir(dir.path().to_path_buf());
         let good_for = |id: &str| reg.get(id).unwrap().good_for.as_str();
@@ -1085,8 +1085,8 @@ mod tests {
             good_for("lama-manga"),
             "Illustrations and flat colour, fast on the GPU. Blurs photo detail on large margins."
         );
-        for e in reg.inpainters() {
-            assert!(!e.good_for.is_empty(), "{}", e.id);
+        for e in reg.entries() {
+            assert!(!e.good_for.trim().is_empty(), "{}", e.id);
             // Plain text: ASCII plus the three symbols the app's fonts are known to draw.
             assert!(
                 e.good_for
@@ -1096,7 +1096,10 @@ mod tests {
                 e.id
             );
         }
-        assert!(reg.upscalers().all(|e| e.good_for.is_empty()));
+        assert_eq!(
+            good_for("realesr-general-x4v3"),
+            "Photos with little time or no GPU: small and fast, slightly softer."
+        );
     }
 
     #[test]

@@ -100,7 +100,7 @@ pub fn size_text(s: &Settings, source: [u32; 2]) -> Result<String, String> {
             w + m.left + m.right,
             h + m.top + m.bottom
         )),
-        None => Err(match s.extend_summary(Some(source)) {
+        None => Err(match s.extend_summary(Some(source), None) {
             Some(Err(e)) => e,
             _ => "These margins cannot be used".into(),
         }),

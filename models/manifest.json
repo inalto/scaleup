@@ -16,7 +16,8 @@
         "fast",
         "default"
       ],
-      "notes": "xinntao/Real-ESRGAN; non-wdn weights only (no denoise-strength companion)"
+      "notes": "xinntao/Real-ESRGAN; non-wdn weights only (no denoise-strength companion)",
+      "good_for": "Photos with little time or no GPU: small and fast, slightly softer."
     },
     {
       "id": "realesrgan-x4plus",
@@ -31,7 +32,8 @@
       "tags": [
         "photo"
       ],
-      "notes": "xinntao/Real-ESRGAN"
+      "notes": "xinntao/Real-ESRGAN",
+      "good_for": "Photos, scans and screenshots: best general quality. Slow on the CPU."
     },
     {
       "id": "realesrgan-x4plus-anime",
@@ -46,7 +48,8 @@
       "tags": [
         "anime"
       ],
-      "notes": "xinntao/Real-ESRGAN"
+      "notes": "xinntao/Real-ESRGAN",
+      "good_for": "Anime, illustrations and line art: keeps lines crisp."
     },
     {
       "id": "realesrgan-x2plus",
@@ -61,7 +64,8 @@
       "tags": [
         "photo"
       ],
-      "notes": "xinntao/Real-ESRGAN"
+      "notes": "xinntao/Real-ESRGAN",
+      "good_for": "Photos that only need 2×: this is the scale the model works at."
     },
     {
       "id": "realesr-animevideov3",
@@ -77,7 +81,8 @@
         "anime",
         "fast"
       ],
-      "notes": "xinntao/Real-ESRGAN"
+      "notes": "xinntao/Real-ESRGAN",
+      "good_for": "Anime frames, lots of them: very fast."
     },
     {
       "id": "4xNomosUni_span_multijpg",
@@ -93,7 +98,8 @@
         "photo",
         "fast"
       ],
-      "notes": "by Phips (Philip Hofmann), CC-BY-4.0"
+      "notes": "by Phips (Philip Hofmann), CC-BY-4.0",
+      "good_for": "JPEG-heavy web photos: trained on compression artefacts. Fast."
     },
     {
       "id": "4x-UltraSharp",
@@ -109,7 +115,8 @@
         "photo",
         "noncommercial"
       ],
-      "notes": "by Kim2091; non-commercial use only"
+      "notes": "by Kim2091; non-commercial use only",
+      "good_for": "Photos that must look very sharp. Non-commercial use only."
     },
     {
       "id": "4x_foolhardy_Remacri",
@@ -125,7 +132,8 @@
         "photo",
         "noncommercial"
       ],
-      "notes": "by Foolhardy; non-commercial use only"
+      "notes": "by Foolhardy; non-commercial use only",
+      "good_for": "Photos that must look very sharp. Non-commercial use only."
     },
     {
       "id": "lama-512",

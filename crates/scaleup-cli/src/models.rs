@@ -87,8 +87,6 @@ pub fn run_models(cmd: &ModelsCmd, cancel: &CancelToken) -> Result<i32, ScaleUpE
                 KindFilter::All => reg.entries().iter().collect(),
             };
             let with_kind = *kind == KindFilter::All;
-            // Only inpainting models have a "good for" line so far.
-            let with_good_for = *kind != KindFilter::Upscale;
             let rows = entries
                 .into_iter()
                 .map(|e| {
@@ -102,9 +100,7 @@ pub fn run_models(cmd: &ModelsCmd, cancel: &CancelToken) -> Result<i32, ScaleUpE
                     if with_kind {
                         row.push(format!("{:?}", e.kind).to_lowercase());
                     }
-                    if with_good_for {
-                        row.push(e.good_for.clone());
-                    }
+                    row.push(e.good_for.clone());
                     row
                 })
                 .collect();
@@ -112,9 +108,7 @@ pub fn run_models(cmd: &ModelsCmd, cancel: &CancelToken) -> Result<i32, ScaleUpE
             if with_kind {
                 head.push("KIND");
             }
-            if with_good_for {
-                head.push("GOOD FOR");
-            }
+            head.push("GOOD FOR");
             print_table(&head, rows);
         }
         ModelsCmd::Info { id } => {

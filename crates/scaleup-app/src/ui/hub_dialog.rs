@@ -17,6 +17,7 @@ use scaleup_core::hub::{
 
 use crate::state::HubFilters;
 use crate::ui::theme;
+use crate::worker::PYTORCH_HINT;
 
 /// The scale chips.
 pub const SCALES: [u32; 5] = [1, 2, 3, 4, 8];
@@ -460,6 +461,10 @@ pub struct HubDialog {
     scroll_to: Option<String>,
     rec: RecommendState,
     confirm: Confirm,
+    /// The model being installed, converted or imported.
+    begun: Option<String>,
+    /// The model whose last install failed, and why, for its details.
+    failed: Option<(String, String)>,
 }
 
 impl HubDialog {
@@ -548,7 +553,28 @@ impl HubDialog {
         self.generation += 1;
     }
 
+    /// The worker was asked to install, convert or import model `id`.
+    pub fn on_begun(&mut self, id: &str) {
+        self.begun = Some(id.to_owned());
+        self.failed = None;
+    }
+
+    /// The worker reported an error: about the model being installed, if there is one.
+    pub fn on_failed(&mut self, why: &str) {
+        if let Some(id) = self.begun.take() {
+            // The details have the buttons the hint sends people to.
+            let why = why.strip_suffix(PYTORCH_HINT).unwrap_or(why);
+            self.failed = Some((id, why.to_owned()));
+        }
+    }
+
+    pub fn on_stopped(&mut self) {
+        self.begun = None;
+    }
+
     pub fn on_installed(&mut self, m: InstalledModel) {
+        self.begun = None;
+        self.failed = None;
         self.opened_pages.remove(&m.id);
         self.installed.upsert(m);
         self.generation += 1;
@@ -887,6 +913,7 @@ impl HubDialog {
                     ui.label(license_words(card.license_class()));
                 });
                 ui.separator();
+                self.failure_block(ui, card, r, busy, actions);
                 self.readiness_block(ui, card, r, busy, actions);
                 self.thumbnails(ui, card);
                 if !card.tags.is_empty() {
@@ -925,6 +952,43 @@ impl HubDialog {
                     }
                 }
             });
+    }
+
+    /// Why this model was not installed, and its PyTorch file when that may work instead.
+    fn failure_block(
+        &mut self,
+        ui: &mut egui::Ui,
+        card: &ModelCard,
+        r: Readiness,
+        busy: bool,
+        actions: &mut Vec<HubAction>,
+    ) {
+        let Some((_, why)) = self.failed.as_ref().filter(|(id, _)| *id == card.id) else {
+            return;
+        };
+        ui.colored_label(ui.visuals().error_fg_color, why);
+        // The block under this one offers the PyTorch file of a model that has nothing else, and
+        // conversion takes RGB models only.
+        if r == Readiness::Downloadable && card.in_ch == 3 && card.out_ch == 3 {
+            match pytorch_source(card) {
+                PytorchSource::Download => {
+                    ui.label(
+                        "Its PyTorch file can be converted to ONNX instead, with Python 3, which needs:",
+                    );
+                    ui.monospace(PIP_INSTALL);
+                    convert_button(ui, card, busy, actions);
+                }
+                PytorchSource::Manual { url, file_name, .. } => {
+                    ui.label(format!(
+                        "Its PyTorch file may work instead. Save it as '{file_name}', then choose Import file…:"
+                    ));
+                    url_line(ui, url);
+                    self.import_button(ui, card, busy, actions);
+                }
+                PytorchSource::None => {}
+            }
+        }
+        ui.separator();
     }
 
     fn readiness_block(
@@ -1795,6 +1859,71 @@ mod tests {
         }
         h.get_by_label("Help me choose…");
         assert_eq!(h.get_all_by_label("Download and convert").count(), 2);
+    }
+
+    #[test]
+    fn a_failed_install_says_why_in_the_details() {
+        use egui_kittest::kittest::Queryable as _;
+        let mut h = window(false, false);
+        // An error while nothing is being installed is not about a model.
+        h.state_mut().0.on_failed("disk full");
+        assert_eq!(h.state().0.failed, None);
+        let id = "4x-DRCT-L";
+        let why = "'4x-DRCT-L' cannot run in ScaleUP: its input has 1 channels instead of 3";
+        h.state_mut().0.on_begun(id);
+        h.state_mut().0.on_failed(&format!("{why}{PYTORCH_HINT}"));
+        h.step();
+        h.step();
+        h.get_by_label(why);
+        h.check_accessibility();
+        // Another model does not show it.
+        h.state_mut().0.selected = None;
+        h.step();
+        h.step();
+        assert!(h.query_by_label(why).is_none());
+        // Trying again clears it, and stopping leaves nothing to blame.
+        h.state_mut().0.on_begun(id);
+        assert_eq!(h.state().0.failed, None);
+        h.state_mut().0.on_stopped();
+        h.state_mut().0.on_failed("disk full");
+        assert_eq!(h.state().0.failed, None);
+    }
+
+    /// A model whose ONNX file was refused offers its PyTorch file, which its state ("Downloadable")
+    /// does not.
+    #[test]
+    fn a_refused_model_offers_its_pytorch_file() {
+        use egui_kittest::kittest::Queryable as _;
+        let card = |url: &str| -> ModelCard {
+            serde_json::from_str(&format!(
+                r#"{{"name":"n","license":null,"architecture":"dat","scale":2,
+                    "inputChannels":3,"outputChannels":3,"resources":[
+                    {{"platform":"onnx","type":"onnx","urls":["https://github.com/t/t/releases/download/v1/m.onnx"]}},
+                    {{"platform":"pytorch","type":"pth","urls":["{url}"]}}]}}"#
+            ))
+            .unwrap()
+        };
+        for (url, label) in [
+            (
+                "https://github.com/t/t/releases/download/v1/m.pth",
+                "Download and convert",
+            ),
+            ("https://mega.nz/file/x/m.pth", "Import file…"),
+        ] {
+            let mut d = HubDialog::default();
+            d.on_begun("");
+            d.on_failed("refused");
+            let mut h = egui_kittest::Harness::new_ui_state(
+                |ui, (d, card, out): &mut (HubDialog, ModelCard, Vec<HubAction>)| {
+                    d.failure_block(ui, card, Readiness::Downloadable, false, out);
+                },
+                (d, card(url), Vec::new()),
+            );
+            h.step();
+            h.get_by_label("refused");
+            h.get_by_label(label);
+            h.check_accessibility();
+        }
     }
 
     #[test]
