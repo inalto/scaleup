@@ -163,6 +163,8 @@ pub trait Inpainter: Send + Sync {
 
 pub mod ort;
 mod ort_inpaint;
+#[cfg(test)]
+pub(crate) mod test_onnx;
 
 pub use self::ort::OrtBackend;
 
