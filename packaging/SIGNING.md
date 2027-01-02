@@ -101,7 +101,8 @@ tagging.** If `APPLE_CERTIFICATE` is set and another secret is missing, the job 
 6. Verifies: `codesign --verify --deep --strict`, Developer ID, timestamp and hardened runtime on
    every Mach-O, `stapler validate` and `spctl --assess` on the app, the dmg and the app inside the
    mounted dmg, and `scaleup --version`. `scaleup devices` also runs, but only as information: the
-   GPU of the runner is virtual.
+   GPU of the runner is virtual. An ad-hoc build is checked too: bundle signature, dmg content and
+   `scaleup --version`.
 
 ### Entitlements: none
 
@@ -138,5 +139,6 @@ repository (reprepro, aptly) signed with a release key. Secrets: `GPG_PRIVATE_KE
 
 - Sign before packaging, verify after, and fail the job if verification fails.
 - Timestamp every signature so it outlives the certificate.
-- Keep the unsigned path working for forks without secrets (`if: secrets.X != ''` guards).
+- Keep the unsigned path working for forks without secrets. An `if:` expression cannot read
+  `secrets`: test the value in a step's shell and set a step output, as `macos_signing_setup.sh` does.
 - Document in `CHANGELOG.md` the first release that ships signed binaries.

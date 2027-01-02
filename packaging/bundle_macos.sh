@@ -191,7 +191,11 @@ if [ "$notarize" = 1 ]; then
 fi
 
 # --- disk image -----------------------------------------------------------------------------------
-hdiutil create -volname ScaleUP -srcfolder "$app" -ov -format UDZO "$dmg"
+# -srcfolder names the folder whose contents fill the volume, so the app goes in a folder of its own.
+# ditto keeps the signature and the stapled ticket.
+mkdir -p "$work/volume"
+ditto "$app" "$work/volume/ScaleUP.app"
+hdiutil create -volname ScaleUP -srcfolder "$work/volume" -ov -format UDZO "$dmg"
 if [ "$identity" != "-" ]; then
   codesign --force --timestamp "${signer[@]}" "$dmg"
 fi

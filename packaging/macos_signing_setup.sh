@@ -41,7 +41,8 @@ setup() {
   rm -rf "$dir"
   mkdir -p "$dir"
   trap 'rm -f "$dir/certificate.p12"' EXIT
-  printf '%s\n' "$APPLE_API_KEY_P8" > "$dir/AuthKey.p8"
+  # A secret stored from a file with CRLF line endings would leave them in the key.
+  printf '%s\n' "$APPLE_API_KEY_P8" | tr -d '\r' > "$dir/AuthKey.p8"
   printf '%s' "$APPLE_CERTIFICATE" | tr -d '[:space:]' | base64 --decode > "$dir/certificate.p12" \
     || fail "APPLE_CERTIFICATE is not valid base64"
 

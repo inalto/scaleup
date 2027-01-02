@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Checks what bundle_macos.sh produced, before it is uploaded. Needs no secret.
-#   both modes      the bundle signature is intact, the dmg is readable, `scaleup --version` starts
-#   developer-id    Developer ID authority, secure timestamp and hardened runtime on every Mach-O,
+#   both modes      the bundle signature is intact, the dmg is readable and holds ScaleUP.app,
+#                   `scaleup --version` starts
+#   developer-id   Developer ID authority, secure timestamp and hardened runtime on every Mach-O,
 #                   stapled tickets and Gatekeeper's verdict on the app, the dmg and the app inside it
 # Usage: packaging/verify_macos.sh <version> ad-hoc|developer-id [out-dir]
 set -euo pipefail
@@ -71,6 +72,12 @@ hdiutil verify "$dmg"
 "$cli/scaleup" --version
 "$app/Contents/MacOS/scaleup" devices || echo "::notice::scaleup devices exited with $? on this runner (advisory)"
 
+# What the user gets: the app at the top of the mounted image.
+hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mnt"
+mounted=1
+[ -x "$mnt/ScaleUP.app/Contents/MacOS/scaleup-app" ] || fail "the dmg does not hold ScaleUP.app"
+codesign --verify --deep --strict --verbose=2 "$mnt/ScaleUP.app"
+
 if [ "$mode" = ad-hoc ]; then
   echo "Ad-hoc build: Developer ID and notarization checks skipped"
   exit 0
@@ -83,10 +90,6 @@ check_app "$app"
 codesign --verify --strict --verbose=2 "$dmg"
 xcrun stapler validate "$dmg"
 spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
-
-# What the user gets: the app inside the mounted image.
-hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mnt"
-mounted=1
 check_app "$mnt/ScaleUP.app"
 
 # Bare executables carry no stapled ticket, and spctl does not assess them: ask for the online ticket.
