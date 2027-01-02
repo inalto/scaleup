@@ -683,6 +683,7 @@ impl App {
                             .shown()
                             .and_then(|at| self.state.history.steps().get(at))
                             .map(|step| &step.settings),
+                        progress: None,
                     },
                 );
                 // The sidebar was drawn before the image area: draw the frame again, so its fields
@@ -880,6 +881,24 @@ mod tests {
                     harness.get_by_label(handle.name());
                 }
             }
+        }
+        // The before/after view, without and with a result.
+        for after in [false, true] {
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size([1200.0, 800.0])
+                .build_ui_state(|ui, app: &mut App| app.frame(ui), app(dir.path()));
+            let ctx = harness.ctx.clone();
+            with_images(harness.state_mut(), &ctx, after);
+            for _ in 0..4 {
+                harness.step();
+            }
+            harness.check_accessibility();
+            let name = if after {
+                "Before and after split"
+            } else {
+                "Image preview"
+            };
+            harness.get_by_label(name);
         }
         // The Try several list, open, with a model not downloaded and one that is.
         let mut app = app_with(dir.path(), settings.clone());

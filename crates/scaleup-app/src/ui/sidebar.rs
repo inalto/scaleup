@@ -1406,6 +1406,7 @@ mod tests {
                             running: false,
                             step: None,
                             step_settings: None,
+                            progress: None,
                         },
                     );
                 },
@@ -1659,6 +1660,7 @@ mod tests {
                                 running: false,
                                 step: None,
                                 step_settings: None,
+                                progress: None,
                             },
                         );
                     });
