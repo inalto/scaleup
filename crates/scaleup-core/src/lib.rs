@@ -1,5 +1,5 @@
 //! `scaleup_core`: upscale RGBA images with ONNX super-resolution models on GPU (CUDA, DirectML,
-//! CoreML) or CPU, with tiling, alpha, TTA, post-resize, progress and cancellation, plus a model
+//! CoreML) or CPU, with tiling, alpha, TTA, post-resize, sharpening, progress and cancellation, plus a model
 //! registry with verified downloads.
 //!
 //! Start with [`Upscaler`] for file-to-file work, or [`upscale`] for in-memory images.
@@ -14,6 +14,7 @@ pub mod io;
 pub mod pipeline;
 pub mod registry;
 pub mod resize;
+pub mod sharpen;
 pub mod tiling;
 pub mod tta;
 
@@ -30,6 +31,8 @@ pub use pipeline::{CancelToken, Phase, Progress, UpscaleOptions, upscale};
 pub use registry::{
     InpaintLayout, ModelEntry, ModelKind, OutputRange, Registry, ResolvedModel, scale_from_name,
 };
+pub use resize::{SizePlan, size_plan};
+pub use sharpen::sharpen;
 
 /// Compiles the README example as a doctest.
 #[cfg(doctest)]

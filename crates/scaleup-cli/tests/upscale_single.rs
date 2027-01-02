@@ -114,3 +114,30 @@ fn existing_output_is_kept_without_overwrite() {
     base(&input, &out).assert().code(0);
     assert_eq!(std::fs::read(&out).unwrap(), b"keep");
 }
+
+#[test]
+fn height_sets_the_exact_size_and_the_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("pic.png");
+    write_png(&input);
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    base(&input, &out).args(["--height", "6"]).assert().code(0);
+    let result = out.join("pic_scaleup_h6px_nearest2x.png");
+    assert_eq!(image::open(result).unwrap().to_rgba8().dimensions(), (6, 6));
+}
+
+#[test]
+fn sharpen_changes_the_output_only_above_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.png");
+    write_png(&input);
+    let run = |name: &str, extra: &[&str]| {
+        let out = dir.path().join(name);
+        base(&input, &out).args(extra).assert().code(0);
+        image::open(out).unwrap().to_rgba8()
+    };
+    let plain = run("plain.png", &[]);
+    assert_eq!(run("zero.png", &["--sharpen", "0"]), plain);
+    assert_ne!(run("full.png", &["--sharpen", "100"]), plain);
+}

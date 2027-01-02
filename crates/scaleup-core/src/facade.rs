@@ -11,9 +11,9 @@ use crate::backend::{
 use crate::extend::{ExtendOptions, Fill, Margins, outpaint, pad_canvas};
 use crate::image32::Image32;
 use crate::io::{OutputFormat, load_image_with_icc, save_image_with_icc};
-use crate::pipeline::{CancelToken, Phase, Progress, UpscaleOptions, upscale};
+use crate::pipeline::{CancelToken, Phase, Progress, UpscaleOptions, finish, upscale};
 use crate::registry::{InpaintLayout, ModelKind, Registry, scale_from_name};
-use crate::resize::{resize_rgba, target_size};
+use crate::resize::size_plan;
 use crate::tiling::{auto_tile_size, room_for_overlap, tile_grid};
 use crate::{Result, ScaleUpError};
 
@@ -34,13 +34,16 @@ pub struct FileJob {
     pub extend: Option<ExtendOptions>,
 }
 
-/// A model whose catalogue entry names the overlap: the ONNX file itself does not say what it is.
-struct WithOverlap {
+/// A model with what its catalogue entry knows about tiling it: the ONNX file itself does not say
+/// what it is.
+struct FromCatalogue {
     inner: Box<dyn Model>,
-    overlap: u32,
+    /// `None` = what the model says.
+    overlap: Option<u32>,
+    blends: bool,
 }
 
-impl Model for WithOverlap {
+impl Model for FromCatalogue {
     fn scale(&self) -> u32 {
         self.inner.scale()
     }
@@ -55,6 +58,11 @@ impl Model for WithOverlap {
 
     fn preferred_overlap(&self) -> u32 {
         self.overlap
+            .unwrap_or_else(|| self.inner.preferred_overlap())
+    }
+
+    fn blends(&self) -> bool {
+        self.blends
     }
 
     fn run(&self, tile: &Image32) -> Result<Image32> {
@@ -143,7 +151,7 @@ impl Upscaler {
         model: &str,
         download_progress: &mut dyn FnMut(u64, u64),
     ) -> Result<Box<dyn Model>> {
-        let (path, scale, overlap) = match self.registry.get(model) {
+        let (path, scale, entry) = match self.registry.get(model) {
             Some(entry) if entry.kind == ModelKind::Inpaint => {
                 return Err(ScaleUpError::InvalidOption(format!(
                     "'{model}' is an inpainting model for canvas extension, not an upscaler; \
@@ -153,7 +161,7 @@ impl Upscaler {
             Some(entry) => (
                 self.registry.ensure(model, download_progress)?,
                 Some(entry.scale),
-                entry.preferred_overlap(),
+                Some(entry),
             ),
             None => {
                 let resolved = self.registry.resolve(model)?;
@@ -163,10 +171,16 @@ impl Upscaler {
         let backend = self.backend_for(&path)?;
         let model = backend.load_model(&path, scale)?;
         *self.active.lock().unwrap_or_else(|e| e.into_inner()) = backend.device().clone();
-        Ok(match overlap {
-            Some(overlap) => Box::new(WithOverlap {
+        Ok(match entry {
+            Some(entry) => Box::new(FromCatalogue {
+                overlap: entry.preferred_overlap(),
+                // The extra backend reads the kind of normalisation from the file.
+                blends: if is_extra_backend_model(&path) {
+                    model.blends()
+                } else {
+                    entry.blends()
+                },
                 inner: model,
-                overlap,
             }),
             None => model,
         })
@@ -243,8 +257,9 @@ impl Upscaler {
     /// aspect the image already has) skip extension entirely.
     ///
     /// `model == None` extends without upscaling: the output is the extended image at its own size,
-    /// and `opts.output_scale`, `opts.output_width`, `opts.tta` and `job.double` are ignored. With no
-    /// model, `job.extend` must be set (`InvalidOption` otherwise).
+    /// and `opts.output_scale`, `opts.output_width`, `opts.output_height`, `opts.tta`,
+    /// `opts.sharpen` and `job.double` are ignored. With no model, `job.extend` must be set (`InvalidOption`
+    /// otherwise).
     ///
     /// Phases come in the order `Loading, Extending, Upscaling, Resizing, Saving`, each only when it
     /// applies. The AI fill reports one tile per window; the upscale then counts its own tiles from
@@ -330,7 +345,8 @@ impl Upscaler {
     }
 
     /// Two model passes at the model's scale, then one resize. With `output_scale = s` the result is
-    /// `s²` times the input; with `output_width` it is that width. Tile progress spans both passes.
+    /// `s²` times the input; with `output_width` or `output_height` that side is exact. Tile
+    /// progress spans both passes.
     fn upscale_twice(
         &self,
         model: &dyn Model,
@@ -341,16 +357,13 @@ impl Upscaler {
     ) -> Result<image::RgbaImage> {
         let (w, h) = input.dimensions();
         let s = model.scale();
-        let target = match opts.output_width {
-            Some(_) => target_size(w, h, s, opts.output_scale, opts.output_width)?,
-            None => {
-                let f = target_size(1, 1, s, opts.output_scale, None)?.0;
-                (w * f * f, h * f * f)
-            }
-        };
+        let target = size_plan(w, h, s, true, opts)?.size;
         let pass_opts = UpscaleOptions {
             output_scale: None,
             output_width: None,
+            output_height: None,
+            // Once, on the final image, not on what the second pass reads.
+            sharpen: 0,
             ..opts.clone()
         };
         let alpha = input.pixels().any(|p| p[3] != 255);
@@ -388,16 +401,13 @@ impl Upscaler {
             },
             cancel,
         )?;
-        if second.dimensions() == target {
-            return Ok(second);
-        }
-        progress(Progress::Phase(Phase::Resizing));
-        Ok(resize_rgba(&second, target.0, target.1))
+        Ok(finish(second, target, opts, progress))
     }
 
     /// Output path for `input` in `out_dir`: `<stem>_scaleup_<s>x_<model_id>.<ext>`, or
-    /// `<stem>_scaleup_<w>px_<model_id>.<ext>` with a custom width. Without an explicit output scale,
-    /// `s` comes from the model id (Upscayl's name rule). See [`Upscaler::output_name_for`] for jobs
+    /// `<stem>_scaleup_<w>px_<model_id>.<ext>` with a custom width (`h<h>px` with a custom height).
+    /// Without an explicit output scale, `s` comes from the model id ([`scale_from_name`]); a caller
+    /// that knows the model's real scale passes [`UpscaleOptions::for_naming`]. See [`Upscaler::output_name_for`] for jobs
     /// that extend the canvas.
     pub fn output_name(
         input: &Path,
@@ -442,10 +452,11 @@ impl Upscaler {
         };
         let tail = match model_id.map(name_part) {
             Some(model_id) => {
-                let size = match (opts.output_width, opts.output_scale) {
-                    (Some(w), _) => format!("{w}px"),
-                    (None, Some(s)) => format!("{s}x"),
-                    (None, None) => format!("{}x", scale_from_name(&model_id)),
+                let size = match (opts.output_width, opts.output_height, opts.output_scale) {
+                    (Some(w), _, _) => format!("{w}px"),
+                    (None, Some(h), _) => format!("h{h}px"),
+                    (None, None, Some(s)) => format!("{s}x"),
+                    (None, None, None) => format!("{}x", scale_from_name(&model_id)),
                 };
                 format!("{ext}_{size}_{model_id}")
             }
@@ -594,12 +605,219 @@ mod tests {
     }
 
     #[test]
-    fn catalogue_model_uses_the_overlap_of_its_architecture() {
+    fn output_names_carry_the_real_scale_and_the_exact_height() {
+        let name = |id: &str, opts: &UpscaleOptions| {
+            Upscaler::output_name(
+                Path::new("a.png"),
+                Path::new("out"),
+                id,
+                opts,
+                OutputFormat::Png,
+            )
+        };
+        let out = |n: &str| Path::new("out").join(n);
+        let none = UpscaleOptions::default();
+        assert_eq!(name("1xDeJPG", &none), out("a_scaleup_1x_1xDeJPG.png"));
+        // The id says nothing: the model's real scale decides.
+        assert_eq!(
+            name("dejpg", &none.for_naming(1)),
+            out("a_scaleup_1x_dejpg.png")
+        );
+        // An explicit scale or size wins over the model's.
+        let two = UpscaleOptions {
+            output_scale: Some(2),
+            ..none.clone()
+        };
+        assert_eq!(
+            name("dejpg", &two.for_naming(1)),
+            out("a_scaleup_2x_dejpg.png")
+        );
+        let high = UpscaleOptions {
+            output_height: Some(1080),
+            ..none.clone()
+        };
+        assert_eq!(
+            name("dejpg", &high.for_naming(1)),
+            out("a_scaleup_h1080px_dejpg.png")
+        );
+        let wide = UpscaleOptions {
+            output_width: Some(1920),
+            ..none.clone()
+        };
+        assert_eq!(wide.for_naming(1), wide);
+    }
+
+    #[test]
+    fn run_file_with_a_1x_model_and_an_exact_height() {
         let dir = tempfile::tempdir().unwrap();
-        let entry = crate::registry::ModelEntry {
-            id: "span".into(),
-            name: "span".into(),
-            arch: "SPAN".into(),
+        let up = cpu_upscaler(dir.path());
+        let model = crate::backend::fake::NearestModel { scale: 1 };
+        let input = write_input(dir.path(), 5, 4);
+        for (name, height, double, size) in [
+            ("own.png", None, false, (5, 4)),
+            ("own2.png", None, true, (5, 4)),
+            ("high.png", Some(8), false, (10, 8)),
+            ("high2.png", Some(2), true, (3, 2)),
+        ] {
+            let job = FileJob {
+                double,
+                ..job(input.clone(), dir.path().join(name))
+            };
+            let opts = UpscaleOptions {
+                output_height: height,
+                ..UpscaleOptions::default()
+            };
+            let out = up
+                .run_file(
+                    Some(&model),
+                    None,
+                    &job,
+                    &opts,
+                    &mut |_| {},
+                    &CancelToken::new(),
+                )
+                .unwrap();
+            assert_eq!(load_image(&out).unwrap().dimensions(), size, "{name}");
+        }
+    }
+
+    #[test]
+    fn catalogue_model_is_tiled_as_its_architecture_needs() {
+        for (arch, overlap, blends) in [
+            ("SPAN", 16, false),
+            ("RealPLKSR", 64, true),
+            // No measured overlap: the safe one.
+            ("realplksr-dysample", 64, true),
+            ("dat", 64, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let registry =
+                Registry::from_entries(vec![nearest2x_entry("m", arch)], dir.path().to_path_buf());
+            std::fs::copy(fixture(), registry.local_path("m")).unwrap();
+            let up = Upscaler::new(DevicePreference::Cpu, registry).unwrap();
+            let model = up.load("m", &mut |_, _| {}).unwrap();
+            assert_eq!(model.preferred_overlap(), overlap, "{arch}");
+            assert_eq!(model.blends(), blends, "{arch}");
+            assert_eq!(model.scale(), 2);
+        }
+    }
+
+    /// On real weights: how much the error against a one-tile run jumps where two tiles meet, with
+    /// and without blending.
+    #[test]
+    #[ignore = "needs a RealPLKSR (GroupNorm) ONNX file; run with: SCALEUP_REALPLKSR=<path> cargo test -p scaleup-core --lib real_realplksr -- --ignored --nocapture"]
+    fn real_realplksr_tiles_meet_without_a_line() {
+        use crate::tiling::run_tiled;
+        struct Blended<'a>(&'a dyn Model, bool);
+        impl Model for Blended<'_> {
+            fn scale(&self) -> u32 {
+                self.0.scale()
+            }
+            fn input_multiple(&self) -> u32 {
+                self.0.input_multiple()
+            }
+            fn blends(&self) -> bool {
+                self.1
+            }
+            fn run(&self, tile: &Image32) -> Result<Image32> {
+                self.0.run(tile)
+            }
+        }
+        let path = std::env::var("SCALEUP_REALPLKSR").expect("SCALEUP_REALPLKSR names the file");
+        let dir = tempfile::tempdir().unwrap();
+        let model = cpu_upscaler(dir.path())
+            .load(&path, &mut |_, _| {})
+            .unwrap();
+        // Dark and smooth on the left, bright and textured on the right, so tile statistics differ.
+        let mut img = Image32::new(192, 128);
+        for c in 0..3 {
+            for y in 0..128 {
+                for x in 0..192 {
+                    let (fx, fy) = (x as f32, y as f32);
+                    let texture = (fx * 0.9 + c as f32).sin() * (fy * 0.7).cos();
+                    img.set(c, x, y, 0.1 + fx / 192.0 * (0.6 + 0.25 * texture));
+                }
+            }
+        }
+        let whole = model.run(&img).unwrap();
+        let s = model.scale();
+        // Tile 128 with overlap 32: keep columns meet at 64 and 128. Returns the mean jump there, and
+        // at columns in the middle of the tiles, where only the detail differs.
+        let jumps = |blends: bool| {
+            let out = run_tiled(
+                &Blended(model.as_ref(), blends),
+                &img,
+                128,
+                32,
+                &mut |_, _| true,
+            )
+            .unwrap();
+            let error = |x, y| out.get(1, x, y) - whole.get(1, x, y);
+            let mean = |columns: [u32; 2]| {
+                let sum: f32 = columns
+                    .iter()
+                    .flat_map(|&x| (0..out.height).map(move |y| (x, y)))
+                    .map(|(x, y)| (error(x, y) - error(x - 1, y)).abs())
+                    .sum();
+                255.0 * sum / (2 * out.height) as f32
+            };
+            (mean([64 * s, 128 * s]), mean([32 * s, 96 * s]))
+        };
+        let ((cut, inside), (blended, _)) = (jumps(false), jumps(true));
+        println!(
+            "mean jump in levels: cut {cut:.3}, blended {blended:.3}, inside the tiles {inside:.3}"
+        );
+        // Detail differs everywhere; the line is what the seams have on top of that.
+        assert!(blended - inside < (cut - inside) / 2.0);
+    }
+
+    /// Both passes blend, and the progress is that of a model that does not.
+    #[test]
+    fn double_upscale_blends_both_passes() {
+        use crate::backend::fake::TileToneModel;
+        let dir = tempfile::tempdir().unwrap();
+        let up = cpu_upscaler(dir.path());
+        let img = image::RgbaImage::from_pixel(150, 40, image::Rgba([100, 100, 100, 255]));
+        let opts = UpscaleOptions {
+            tile_size: 64,
+            tile_overlap: Some(16),
+            ..Default::default()
+        };
+        let run = |blends: bool| {
+            let mut tiles = Vec::new();
+            let out = up
+                .upscale_twice(
+                    &TileToneModel::new(2, blends),
+                    &img,
+                    &opts,
+                    &mut |p| {
+                        if let Progress::Tiles { done, total } = p {
+                            tiles.push((done, total));
+                        }
+                    },
+                    &CancelToken::new(),
+                )
+                .unwrap();
+            assert_eq!(out.dimensions(), (600, 160));
+            let step = (1..600)
+                .map(|x| out.get_pixel(x, 20)[0].abs_diff(out.get_pixel(x - 1, 20)[0]))
+                .max()
+                .unwrap();
+            (step, tiles)
+        };
+        let ((hard, hard_tiles), (soft, soft_tiles)) = (run(false), run(true));
+        assert!(hard >= 45, "{hard}");
+        // 51 levels over 16 output pixels in the second pass, half of that per pixel in the first.
+        assert!(soft <= 6, "{soft}");
+        assert_eq!(hard_tiles, soft_tiles);
+    }
+
+    /// The nearest-2x fixture as a catalogue model of architecture `arch`.
+    fn nearest2x_entry(id: &str, arch: &str) -> crate::registry::ModelEntry {
+        crate::registry::ModelEntry {
+            id: id.into(),
+            name: id.into(),
+            arch: arch.into(),
             scale: 2,
             license: "MIT".into(),
             commercial: true,
@@ -613,13 +831,7 @@ mod tests {
             kind: ModelKind::Upscale,
             good_for: String::new(),
             layout: InpaintLayout::default(),
-        };
-        let registry = Registry::from_entries(vec![entry], dir.path().to_path_buf());
-        std::fs::copy(fixture(), registry.local_path("span")).unwrap();
-        let up = Upscaler::new(DevicePreference::Cpu, registry).unwrap();
-        let model = up.load("span", &mut |_, _| {}).unwrap();
-        assert_eq!(model.preferred_overlap(), 16);
-        assert_eq!(model.scale(), 2);
+        }
     }
 
     #[test]
@@ -805,6 +1017,39 @@ mod tests {
             .filter(|n| n.starts_with("cancelled"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn double_sharpens_only_the_final_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = cpu_upscaler(dir.path());
+        let model = up.load(&fixture(), &mut |_, _| {}).unwrap();
+        let input = write_input(dir.path(), 5, 4);
+        let run = |name: &str, sharpen: u8| {
+            let output = dir.path().join(name);
+            let j = FileJob {
+                double: true,
+                ..job(input.clone(), output.clone())
+            };
+            let opts = UpscaleOptions {
+                output_scale: Some(3),
+                sharpen,
+                ..UpscaleOptions::default()
+            };
+            up.run_file(
+                Some(model.as_ref()),
+                None,
+                &j,
+                &opts,
+                &mut |_| {},
+                &CancelToken::new(),
+            )
+            .unwrap();
+            load_image(&output).unwrap()
+        };
+        let mut want = run("plain.png", 0);
+        crate::sharpen::sharpen(&mut want, 1.0);
+        assert_eq!(run("sharp.png", 100), want);
     }
 
     fn right(px: u32, fill: Fill) -> ExtendOptions {

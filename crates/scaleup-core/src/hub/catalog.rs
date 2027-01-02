@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use super::guard::is_unsupported_arch;
 use super::installed::Installed;
 use super::license::{LicenseClass, classify_license, commercial_ok};
 use crate::{Result, ScaleUpError};
@@ -362,12 +363,12 @@ pub(crate) fn is_native(m: &ModelCard, caps: &Capabilities) -> bool {
 }
 
 /// The files of `m` this host can run: ONNX with an ONNX runtime, PyTorch files of a native
-/// architecture. Models that are not RGB-in, RGB-out have none.
+/// architecture. Models that are not RGB-in, RGB-out and denied architectures have none.
 pub(crate) fn runnable_resources<'a>(
     m: &'a ModelCard,
     caps: &Capabilities,
 ) -> impl Iterator<Item = &'a Resource> {
-    let rgb = m.in_ch == 3;
+    let rgb = m.in_ch == 3 && !is_unsupported_arch(&m.architecture);
     let native = is_native(m, caps);
     m.resources.iter().filter(move |r| {
         rgb && match r.platform.as_deref() {
@@ -382,7 +383,7 @@ pub fn readiness(card: &ModelCard, caps: &Capabilities, installed: &Installed) -
     if installed.get(&card.id).is_some() {
         return Readiness::Installed;
     }
-    if card.in_ch != 3 {
+    if card.in_ch != 3 || is_unsupported_arch(&card.architecture) {
         return Readiness::Unsupported;
     }
     let mut runnable = runnable_resources(card, caps).peekable();
@@ -432,7 +433,7 @@ pub(crate) fn is_direct_host(url: &str) -> bool {
 /// Relative cost of an architecture: 0 fastest, 3 slowest or unknown.
 pub fn speed_tier(arch: &str) -> u8 {
     match arch.to_lowercase().as_str() {
-        "compact" | "span" => 0,
+        "compact" | "span" | "mosr" | "moesr" | "fdat" => 0,
         "esrgan" | "realplksr" | "spsr" | "esrgan+" => 1,
         "omnisr" | "swinir" | "srformer" | "dat" | "hat" | "rgt" | "drct" | "atd" | "grl" => 2,
         _ => 3,
@@ -746,8 +747,29 @@ mod tests {
     }
 
     #[test]
+    fn denied_architectures_are_unsupported() {
+        use crate::hub::download::testing::{card, resource};
+        let caps = Capabilities {
+            onnx: true,
+            native_archs: Vec::new(),
+        };
+        for arch in ["tscunet", "wavesmfa-dyvsr"] {
+            for platform in ["onnx", "pytorch"] {
+                let url = "https://github.com/a/b/releases/download/v1/m.bin";
+                let c = card(arch, vec![resource("pth", platform, None, &[url])]);
+                assert_eq!(runnable_resources(&c, &caps).count(), 0, "{arch}");
+                assert_eq!(
+                    readiness(&c, &caps, &Installed::default()),
+                    Readiness::Unsupported,
+                    "{arch} {platform}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn speed_tier_table() {
-        for a in ["compact", "span"] {
+        for a in ["compact", "span", "mosr", "MoSR", "moesr", "fdat"] {
             assert_eq!(speed_tier(a), 0, "{a}");
         }
         for a in ["esrgan", "realplksr", "spsr", "esrgan+"] {

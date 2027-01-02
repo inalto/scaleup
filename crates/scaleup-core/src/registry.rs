@@ -163,11 +163,23 @@ impl ModelEntry {
             "span" => Some(16),
             "srvggnetcompact" | "compact" => Some(32),
             "rrdbnet" | "esrgan" => Some(64),
+            // Not measured: the receptive field is unknown, so the wider overlap.
+            "mosr" => Some(64),
             // Not measured: 17x17 kernels give a receptive radius above 100 pixels, and the wgpu
             // backend asks for 64 from the graph of such a model.
             "realplksr" => Some(64),
             _ => None,
         }
+    }
+
+    /// Whether the tiles of this architecture need blending (see [`crate::Model::blends`]): RealPLKSR
+    /// normalises over its whole input unless it was trained with layer norm. The entry does not say
+    /// which, so all of them blend; for one with layer norm that only mixes tiles that already agree.
+    pub fn blends(&self) -> bool {
+        // The DySample variant differs in the upsampler alone.
+        ["realplksr", "realplksr-dysample"]
+            .iter()
+            .any(|a| self.arch.eq_ignore_ascii_case(a))
     }
 }
 
@@ -585,13 +597,30 @@ fn download_verified(
     Ok(())
 }
 
-/// Upscayl's rule: `x2`/`2x` → 2, `x3`/`3x` → 3, anything else → 4 (case-insensitive).
+/// Upscayl's rule: `x2`/`2x` → 2, `x3`/`3x` → 3, anything else → 4 (case-insensitive), plus
+/// `x1`/`1x` → 1 for restoration models, where the 1 is a number of its own, the `x` of `x1` does
+/// not end a word (`flux1`) and the name says no 4.
 pub fn scale_from_name(name: &str) -> u32 {
     let n = name.to_ascii_lowercase();
+    let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
     if n.contains("x2") || n.contains("2x") {
         2
     } else if n.contains("x3") || n.contains("3x") {
         3
+    } else if n.contains("x4") || n.contains("4x") {
+        4
+    } else if n
+        .match_indices("1x")
+        .any(|(i, _)| !digit(n[..i].chars().next_back()))
+        || n.match_indices("x1").any(|(i, _)| {
+            !digit(n[i + 2..].chars().next())
+                && !n[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric)
+        })
+    {
+        1
     } else {
         4
     }
@@ -803,9 +832,26 @@ mod tests {
         assert_eq!(arch("compact").preferred_overlap(), Some(32));
         assert_eq!(arch("span").preferred_overlap(), Some(16));
         assert_eq!(arch("dat").preferred_overlap(), None);
+        assert_eq!(arch("MoSR").preferred_overlap(), Some(64));
         // From the receptive radius of its 17x17 kernels, as the wgpu graph gives it.
         assert_eq!(arch("realplksr").preferred_overlap(), Some(64));
         assert_eq!(arch("RealPLKSR").preferred_overlap(), Some(64));
+    }
+
+    #[test]
+    fn realplksr_entries_blend_their_tiles() {
+        let arch = |a: &str| ModelEntry {
+            arch: a.into(),
+            ..entry("m", String::new(), String::new())
+        };
+        for a in ["realplksr", "RealPLKSR", "realplksr-dysample"] {
+            assert!(arch(a).blends(), "{a}");
+        }
+        for a in [
+            "RRDBNet", "esrgan", "SPAN", "compact", "dat", "onnx", "plksr",
+        ] {
+            assert!(!arch(a).blends(), "{a}");
+        }
     }
 
     fn installed_model(
@@ -1158,6 +1204,17 @@ mod tests {
         assert_eq!(scale_from_name("model_X3.onnx"), 3);
         assert_eq!(scale_from_name("2X-thing"), 2);
         assert_eq!(scale_from_name("plain"), 4);
+        assert_eq!(scale_from_name("1xDeJPG_realplksr"), 1);
+        assert_eq!(scale_from_name("denoise-x1"), 1);
+        assert_eq!(scale_from_name("1X_DeH264.onnx"), 1);
+        // Not a 1: part of a longer number, or a name that also says 4.
+        assert_eq!(scale_from_name("model_x16"), 4);
+        assert_eq!(scale_from_name("11x-thing"), 4);
+        assert_eq!(scale_from_name("4x_net_x1"), 4);
+        // Nor where the x ends a word.
+        assert_eq!(scale_from_name("flux1-sharp"), 4);
+        assert_eq!(scale_from_name("x1-dejpg"), 1);
+        assert_eq!(scale_from_name("realesr-general-x4v3"), 4);
     }
 
     #[test]

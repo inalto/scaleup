@@ -15,6 +15,7 @@ use super::download::{
     Checked, Fetched, Host, Http, check_id, check_import, classify_url, fetch,
     manual_pytorch_error, register,
 };
+use super::guard::{check_arch, is_unsupported_arch};
 use super::installed::{Installed, InstalledModel};
 use crate::{Result, ScaleUpError};
 
@@ -234,8 +235,10 @@ fn file_sha256(path: &Path) -> Result<String> {
 }
 
 fn pytorch_resources(card: &ModelCard) -> impl Iterator<Item = &Resource> {
-    card.resources.iter().filter(|r| {
-        r.platform.as_deref() == Some("pytorch")
+    let denied = is_unsupported_arch(&card.architecture);
+    card.resources.iter().filter(move |r| {
+        !denied
+            && r.platform.as_deref() == Some("pytorch")
             && CHECKPOINT_EXTENSIONS
                 .iter()
                 .any(|e| r.kind.eq_ignore_ascii_case(e))
@@ -338,6 +341,7 @@ pub fn install_converted(
     converting: &mut dyn FnMut(),
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<InstalledModel> {
+    check_arch(card)?;
     check_rgb(card)?;
     let Some((resource, idx)) = pick_pytorch(card) else {
         return Err(if manual_pytorch(card).is_some() {

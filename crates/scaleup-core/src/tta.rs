@@ -73,6 +73,11 @@ impl Model for TtaModel<'_> {
         self.inner.preferred_overlap()
     }
 
+    /// Averaging the variants of one tile leaves it as different from its neighbours as before.
+    fn blends(&self) -> bool {
+        self.inner.blends()
+    }
+
     fn run(&self, tile: &Image32) -> Result<Image32> {
         let mut sum: Option<Image32> = None;
         for k in 0..8 {
@@ -164,5 +169,14 @@ mod tests {
             }
         }
         assert_eq!(TtaModel { inner: &Wants24 }.preferred_overlap(), 24);
+    }
+
+    #[test]
+    fn tta_passes_the_blending_on() {
+        use crate::backend::fake::TileToneModel;
+        for blends in [false, true] {
+            let inner = TileToneModel::new(2, blends);
+            assert_eq!(TtaModel { inner: &inner }.blends(), blends);
+        }
     }
 }

@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 
 use super::catalog::{Capabilities, ModelCard, Resource, is_native, runnable_resources, url_host};
 use super::convert::{manual_pytorch, pick_pytorch};
+use super::guard::{check_arch, check_onnx, download_url, is_zip};
 use super::installed::{Installed, InstalledModel};
 use crate::{Result, ScaleUpError};
 
@@ -585,6 +586,7 @@ pub fn install(
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<InstalledModel> {
     check_id(&card.id)?;
+    check_arch(card)?;
     let Some((resource, idx)) = pick_resource(card, caps) else {
         let rgb = card.in_ch == 3 && card.out_ch == 3;
         return Err(match card.resources.iter().find(|r| !r.urls.is_empty()) {
@@ -611,7 +613,10 @@ pub fn install(
             }
         });
     };
-    let fetched = fetch(card, resource, idx, models_dir, http, progress)?;
+    let fetched = fetch(card, resource, idx, models_dir, http, progress).map_err(|e| match e {
+        ScaleUpError::Model(why) => ScaleUpError::Model(why + &pytorch_hint(card)),
+        e => e,
+    })?;
     register(
         card,
         models_dir,
@@ -621,6 +626,38 @@ pub fn install(
         fetched.verified,
         &fetched.url,
     )
+}
+
+/// What to try when the ONNX file of `card` cannot run and it has a PyTorch file too. (Where this
+/// machine runs that file as it is and can download it, [`pick_resource`] already takes it.)
+fn pytorch_hint(card: &ModelCard) -> String {
+    // Conversion takes RGB models only.
+    if card.in_ch != 3 || card.out_ch != 3 {
+        return String::new();
+    }
+    if pick_pytorch(card).is_some() {
+        format!(
+            ". Its PyTorch file can be converted instead: `scaleup hub install {} --convert` (needs Python)",
+            card.id
+        )
+    } else if let Some((r, idx)) = manual_pytorch(card) {
+        format!(
+            ". Its PyTorch file may work: download {} in a browser and run `scaleup hub import {} <file>`",
+            r.urls[idx], card.id
+        )
+    } else {
+        String::new()
+    }
+}
+
+/// Fails when the first bytes of a file are no model of this format: a zip archive.
+fn check_magic(prefix: &[u8], format: &str, what: &str) -> Result<()> {
+    if format != "pth" && is_zip(prefix) {
+        return Err(ScaleUpError::Download(format!(
+            "{what}: this is a zip archive, not a model file; unpack it and import the model file inside"
+        )));
+    }
+    Ok(())
 }
 
 /// A downloaded file of a card, at its final name, not yet recorded in `installed.json`.
@@ -645,8 +682,10 @@ pub(crate) fn fetch(
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<Fetched> {
     check_id(&card.id)?;
+    check_arch(card)?;
     let format = valid_format(&resource.kind)?;
-    let url = resource.urls[idx].as_str();
+    let url = download_url(&resource.urls[idx]);
+    let url = url.as_str();
     let sha = non_empty(&resource.sha256);
     let expected_name = file_name(url, None, &card.id, &format);
     let host = classify_url(url);
@@ -669,6 +708,7 @@ pub(crate) fn fetch(
             card.id
         )));
     }
+    check_magic(&opened.prefix, &format, url)?;
     let name = file_name(
         url,
         opened.content_disposition.as_deref(),
@@ -699,6 +739,13 @@ pub(crate) fn fetch(
         return Err(ScaleUpError::Download(format!(
             "{url}: sha256 mismatch: expected {expected}, got {actual}"
         )));
+    }
+    // Before the rename: a file that cannot run must not replace an earlier install.
+    if format == "onnx"
+        && let Err(e) = check_onnx(&card.id, &part)
+    {
+        let _ = fs::remove_file(&part);
+        return Err(e);
     }
     if let Err(e) = fs::rename(&part, &dest) {
         let _ = fs::remove_file(&part);
@@ -779,7 +826,8 @@ pub(crate) fn register(
 
 /// Registers a file the user downloaded by hand: its SHA-256 must match a file of the card
 /// (a card without a hash for that file type accepts it as unverified). The file is moved to
-/// `<models_dir>/hub/<id>/<its name>`; a file that does not match is left where it is.
+/// `<models_dir>/hub/<id>/<its name>`; a file that does not match, or an ONNX file that cannot
+/// run, is left where it is.
 pub fn import_file(card: &ModelCard, file: &Path, models_dir: &Path) -> Result<InstalledModel> {
     let Checked {
         name,
@@ -788,6 +836,9 @@ pub fn import_file(card: &ModelCard, file: &Path, models_dir: &Path) -> Result<I
         verified,
         source_url,
     } = check_import(card, file)?;
+    if format == "onnx" {
+        check_onnx(&card.id, file)?;
+    }
     let dir = models_dir.join("hub").join(&card.id);
     fs::create_dir_all(&dir)?;
     let dest = dir.join(&name);
@@ -827,6 +878,7 @@ pub(crate) struct Checked {
 /// type accepts it as unverified).
 pub(crate) fn check_import(card: &ModelCard, file: &Path) -> Result<Checked> {
     check_id(&card.id)?;
+    check_arch(card)?;
     let name = file
         .file_name()
         .map(|n| sanitize_name(&n.to_string_lossy()))
@@ -838,8 +890,19 @@ pub(crate) fn check_import(card: &ModelCard, file: &Path) -> Result<Checked> {
             file.display()
         ))
     })?;
-    let mut reader =
-        File::open(file).map_err(|e| ScaleUpError::Download(format!("{}: {e}", file.display())))?;
+    let open_err = |e: std::io::Error| ScaleUpError::Download(format!("{}: {e}", file.display()));
+    let mut prefix = Vec::new();
+    File::open(file)
+        .and_then(|f| f.take(SNIFF_LEN as u64).read_to_end(&mut prefix))
+        .map_err(open_err)?;
+    if looks_like_html(None, &prefix) {
+        return Err(ScaleUpError::Download(format!(
+            "{}: this is a web page, not a model file",
+            file.display()
+        )));
+    }
+    check_magic(&prefix, &ext, &file.display().to_string())?;
+    let mut reader = File::open(file).map_err(open_err)?;
     let actual = crate::registry::sha256_of(&mut reader)?;
     let hash_matches =
         |r: &&Resource| non_empty(&r.sha256).is_some_and(|s| s.eq_ignore_ascii_case(&actual));
@@ -1520,6 +1583,112 @@ mod tests {
                 .contains("`scaleup hub install 4x-Test --convert`"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn hugging_face_blob_link_is_fetched_from_resolve() {
+        let c = card(
+            "span",
+            vec![resource(
+                "onnx",
+                "onnx",
+                None,
+                &["https://huggingface.co/a/b/blob/main/4x-Test.onnx"],
+            )],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let http = Fake::with(vec![resp(b"w", "application/octet-stream")]);
+        let m = install(&c, dir.path(), &onnx_caps(), &http, &mut |_, _| {}).unwrap();
+        let resolved = "https://huggingface.co/a/b/resolve/main/4x-Test.onnx";
+        assert_eq!(http.requests()[0].0, resolved);
+        assert_eq!(m.source_url, resolved);
+    }
+
+    #[test]
+    fn zip_payload_is_rejected() {
+        let c = card("span", vec![resource("onnx", "onnx", None, &[GH])]);
+        let dir = tempfile::tempdir().unwrap();
+        let http = Fake::with(vec![resp(b"PK\x03\x04....", "application/zip")]);
+        let msg = install(&c, dir.path(), &onnx_caps(), &http, &mut |_, _| {})
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("zip archive"), "{msg}");
+        assert!(leftovers(dir.path()).is_empty());
+        assert!(Installed::load(dir.path()).get("4x-Test").is_none());
+    }
+
+    #[test]
+    fn imported_zip_or_web_page_is_named_and_kept() {
+        let c = card(
+            "span",
+            vec![resource("onnx", "onnx", Some(sha(b"right")), &[GH])],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("saved.onnx");
+        for (body, expected) in [
+            (&b"PK\x03\x04...."[..], "zip archive"),
+            (&b"<!DOCTYPE html><html></html>"[..], "web page"),
+        ] {
+            std::fs::write(&src, body).unwrap();
+            let msg = import_file(&c, &src, dir.path()).unwrap_err().to_string();
+            assert!(msg.contains(expected), "{msg}");
+            assert!(src.exists());
+        }
+    }
+
+    #[test]
+    fn onnx_that_cannot_run_is_not_installed_and_keeps_the_earlier_one() {
+        use crate::backend::test_onnx::{FLOAT, model};
+        let good = model(FLOAT, &[&[1, 3, -1, -1]]);
+        let fixed = model(FLOAT, &[&[1, 3, 64, 64]]);
+        let c = card(
+            "span",
+            vec![
+                resource("onnx", "onnx", None, &[GH]),
+                resource("pth", "pytorch", None, &["https://github.com/a/b/m.pth"]),
+            ],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let binary = "application/octet-stream";
+        let http = Fake::with(vec![resp(&good, binary), resp(&fixed, binary)]);
+        let m = install(&c, dir.path(), &onnx_caps(), &http, &mut |_, _| {}).unwrap();
+        let msg = install(&c, dir.path(), &onnx_caps(), &http, &mut |_, _| {})
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("input size is fixed"), "{msg}");
+        assert!(msg.contains("hub install 4x-Test --convert"), "{msg}");
+        assert_eq!(leftovers(dir.path()), ["4x-Test.onnx"]);
+        assert_eq!(std::fs::read(&m.file).unwrap(), good);
+
+        // No advice to convert what the conversion refuses.
+        let gray = ModelCard {
+            out_ch: 1,
+            ..c.clone()
+        };
+        let http = Fake::with(vec![resp(&fixed, binary)]);
+        let msg = install(&gray, dir.path(), &onnx_caps(), &http, &mut |_, _| {})
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("input size is fixed"), "{msg}");
+        assert!(!msg.contains("--convert"), "{msg}");
+
+        let src = dir.path().join("fixed.onnx");
+        std::fs::write(&src, &fixed).unwrap();
+        let msg = import_file(&c, &src, dir.path()).unwrap_err().to_string();
+        assert!(msg.contains("input size is fixed"), "{msg}");
+        assert!(src.exists());
+    }
+
+    #[test]
+    fn denied_architecture_makes_no_request() {
+        let c = card("tscunet", vec![resource("onnx", "onnx", None, &[GH])]);
+        let dir = tempfile::tempdir().unwrap();
+        let http = Fake::default();
+        let msg = install(&c, dir.path(), &onnx_caps(), &http, &mut |_, _| {})
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("video architecture"), "{msg}");
+        assert!(http.requests().is_empty());
     }
 
     #[test]

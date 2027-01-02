@@ -1,4 +1,4 @@
-//! The backend-agnostic `upscale()` pipeline: tiling, alpha, TTA, resize, progress and cancellation.
+//! The backend-agnostic `upscale()` pipeline: tiling, alpha, TTA, resize, sharpening, progress and cancellation.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,7 +7,8 @@ use image::{Rgba, RgbaImage};
 
 use crate::backend::{DeviceKind, Model};
 use crate::image32::Image32;
-use crate::resize::{resize_rgba, target_size};
+use crate::resize::{resize_rgba, size_plan};
+use crate::sharpen::sharpen;
 use crate::tiling::{auto_tile_size, room_for_overlap, run_tiled_into, tile_grid};
 use crate::tta::TtaModel;
 use crate::{Result, ScaleUpError};
@@ -33,13 +34,31 @@ pub struct UpscaleOptions {
     pub tile_overlap: Option<u32>,
     /// Average over 8 dihedral variants (8× slower, slightly better).
     pub tta: bool,
-    /// Final scale 2, 3 or 4; `None` = the model's scale.
+    /// Final scale 2, 3 or 4; `None` = the model's own scale (also 1, for a 1x model).
     pub output_scale: Option<u32>,
     /// Final width in pixels (height keeps the aspect ratio); overrides `output_scale`.
     pub output_width: Option<u32>,
+    /// Final height in pixels (width keeps the aspect ratio); overrides `output_scale`. Not
+    /// together with `output_width`.
+    pub output_height: Option<u32>,
+    /// Sharpening of the finished image in percent, 0 (off) to 100; more counts as 100. See
+    /// [`crate::sharpen::sharpen`].
+    pub sharpen: u8,
 }
 
 impl UpscaleOptions {
+    /// These options as [`crate::facade::Upscaler::output_name_for`] should read them for a model
+    /// of `model_scale`: with no size asked for, the result has the model's own scale, which is then
+    /// named instead of the guess from the model id. Not for running: a scale of 1 is not an
+    /// `output_scale` to ask for.
+    pub fn for_naming(&self, model_scale: u32) -> UpscaleOptions {
+        let sized = self.output_width.is_some() || self.output_height.is_some();
+        UpscaleOptions {
+            output_scale: self.output_scale.or((!sized).then_some(model_scale)),
+            ..self.clone()
+        }
+    }
+
     /// The overlap to use with `model`.
     pub fn overlap_for(&self, model: &dyn Model) -> u32 {
         self.tile_overlap
@@ -108,7 +127,7 @@ pub fn upscale(
             "image has zero width or height".into(),
         ));
     }
-    let target = target_size(w, h, model.scale(), opts.output_scale, opts.output_width)?;
+    let target = size_plan(w, h, model.scale(), false, opts)?.size;
     let overlap = opts.overlap_for(model);
     let tile = if opts.tile_size == 0 {
         room_for_overlap(auto_tile_size(DeviceKind::Cpu, None), overlap)
@@ -137,7 +156,8 @@ pub fn upscale(
     let total = per_pass * if has_alpha { 2 } else { 1 };
 
     progress(Progress::Phase(Phase::Upscaling));
-    // Tiles are written straight into the 8-bit output, so peak memory is the output plus one tile.
+    // Tiles are written straight into the 8-bit output, so peak memory is the output plus one tile,
+    // or plus one row of tiles for a model whose tiles are blended.
     let s = model.scale();
     let mut out =
         RgbaImage::from_pixel(w * s, h * s, Rgba([0, 0, 0, uniform_alpha.unwrap_or(255)]));
@@ -172,11 +192,24 @@ pub fn upscale(
         pass(&gray, per_pass, 3..4, progress)?;
     }
 
-    if out.dimensions() == target {
-        return Ok(out);
-    }
-    progress(Progress::Phase(Phase::Resizing));
-    Ok(resize_rgba(&out, target.0, target.1))
+    Ok(finish(out, target, opts, progress))
+}
+
+/// What follows the model passes: the resize to `target`, if needed, then the sharpening.
+pub(crate) fn finish(
+    image: RgbaImage,
+    target: (u32, u32),
+    opts: &UpscaleOptions,
+    progress: &mut dyn FnMut(Progress),
+) -> RgbaImage {
+    let mut image = if image.dimensions() == target {
+        image
+    } else {
+        progress(Progress::Phase(Phase::Resizing));
+        resize_rgba(&image, target.0, target.1)
+    };
+    sharpen(&mut image, f32::from(opts.sharpen) / 100.0);
+    image
 }
 
 #[cfg(test)]
@@ -207,6 +240,32 @@ mod tests {
             );
             crate::backend::fake::NearestModel { scale: 2 }.run(tile)
         }
+    }
+
+    #[test]
+    fn sharpening_comes_after_the_resize() {
+        let img = RgbaImage::from_fn(12, 10, |x, y| {
+            let v = if x < 6 { 70 } else { 180 };
+            Rgba([v, v, (y * 20) as u8, 255])
+        });
+        let run = |sharpen: u8| {
+            upscale(
+                &crate::backend::fake::NearestModel { scale: 4 },
+                &img,
+                &UpscaleOptions {
+                    output_scale: Some(2),
+                    sharpen,
+                    ..UpscaleOptions::default()
+                },
+                &mut |_| {},
+                &CancelToken::new(),
+            )
+            .unwrap()
+        };
+        let mut want = run(0);
+        crate::sharpen::sharpen(&mut want, 0.4);
+        assert_ne!(want, run(0));
+        assert_eq!(run(40), want);
     }
 
     #[test]
@@ -377,6 +436,75 @@ mod tests {
             let mut out = NearestModel { scale: 2 }.run(tile)?;
             out.data.iter_mut().for_each(|v| *v += 3.0 / 255.0);
             Ok(out)
+        }
+    }
+
+    /// Blending concerns what differs between tiles: an exact model gives the same bytes either way.
+    #[test]
+    fn blending_an_exact_model_changes_nothing() {
+        struct Blended;
+        impl Model for Blended {
+            fn scale(&self) -> u32 {
+                2
+            }
+            fn blends(&self) -> bool {
+                true
+            }
+            fn run(&self, tile: &Image32) -> Result<Image32> {
+                NearestModel { scale: 2 }.run(tile)
+            }
+        }
+        let img = RgbaImage::from_fn(150, 97, |x, y| {
+            Rgba([(x * 9) as u8, (y * 5) as u8, (x * y) as u8, (x + y) as u8])
+        });
+        for tta in [false, true] {
+            let opts = UpscaleOptions {
+                tile_size: 64,
+                tta,
+                ..Default::default()
+            };
+            let run = |model: &dyn Model| {
+                let mut events = Vec::new();
+                let out = upscale(
+                    model,
+                    &img,
+                    &opts,
+                    &mut |p| events.push(p),
+                    &CancelToken::new(),
+                )
+                .unwrap();
+                (out, events)
+            };
+            assert_eq!(run(&Blended), run(&NearestModel { scale: 2 }), "tta {tta}");
+        }
+    }
+
+    #[test]
+    fn colour_and_alpha_passes_are_both_blended() {
+        use crate::backend::fake::TileToneModel;
+        // One differing pixel gives the alpha its own pass; the row looked at is flat.
+        let mut img = RgbaImage::from_pixel(150, 40, Rgba([100, 100, 100, 100]));
+        img.put_pixel(0, 0, Rgba([100, 100, 100, 101]));
+        let opts = UpscaleOptions {
+            tile_size: 64,
+            ..Default::default()
+        };
+        let largest_step = |blends: bool, channel: usize| {
+            let model = TileToneModel::new(2, blends);
+            let out = upscale(&model, &img, &opts, &mut |_| {}, &CancelToken::new()).unwrap();
+            (1..out.width())
+                .map(|x| {
+                    let at = |x| out.get_pixel(x, 20)[channel];
+                    at(x).abs_diff(at(x - 1))
+                })
+                .max()
+                .unwrap()
+        };
+        for channel in [0, 3] {
+            assert_eq!(largest_step(false, channel), 51, "channel {channel}");
+            // 51 levels over a ramp of 16 output pixels, and the rounding.
+            let blended = largest_step(true, channel);
+            assert!((1..=4).contains(&blended), "channel {channel}: {blended}");
         }
     }
 

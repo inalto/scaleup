@@ -9,9 +9,11 @@ use std::sync::{Mutex, OnceLock};
 use ::ort::environment::Environment;
 use ::ort::session::Session;
 use ::ort::session::builder::SessionBuilder;
-use ::ort::value::TensorRef;
+use ::ort::value::{TensorElementType, TensorRef, ValueType};
+use half::f16;
 
 use crate::backend::{Backend, DeviceInfo, DeviceKind, DevicePreference, Model};
+use crate::hub::guard::{Element, InputInfo};
 use crate::image32::Image32;
 use crate::{Result, ScaleUpError};
 
@@ -33,6 +35,36 @@ fn environment() -> Result<&'static Environment> {
     .map_err(|e| ScaleUpError::Backend(e.clone()))
 }
 
+fn element(ty: &ValueType) -> Element {
+    match ty {
+        ValueType::Tensor { ty, .. } if *ty == TensorElementType::Float32 => Element::F32,
+        ValueType::Tensor { ty, .. } if *ty == TensorElementType::Float16 => Element::F16,
+        _ => Element::Other,
+    }
+}
+
+/// The required inputs of the ONNX file at `path` (initializers are not among them), read on the
+/// CPU.
+pub(crate) fn inspect_inputs(path: &Path) -> Result<Vec<InputInfo>> {
+    // Read here rather than by ONNX Runtime: a handle it opens is inherited by a process started
+    // meanwhile (a conversion), and on Windows the downloaded file then cannot be renamed.
+    let bytes = std::fs::read(path)?;
+    let session = builder_for(&cpu_device())?
+        .commit_from_memory(&bytes)
+        .map_err(backend_err)?;
+    Ok(session
+        .inputs()
+        .iter()
+        .map(|input| InputInfo {
+            element: element(input.dtype()),
+            shape: match input.dtype() {
+                ValueType::Tensor { shape, .. } => shape.to_vec(),
+                _ => Vec::new(),
+            },
+        })
+        .collect())
+}
+
 /// Tiny 2× model used to prove a device can actually create and run a session.
 const PROBE_MODEL: &[u8] = include_bytes!("../../../../tests/fixtures/nearest2x.onnx");
 
@@ -45,6 +77,7 @@ fn verify_device(device: &DeviceInfo) -> Result<()> {
     let model = OrtModel {
         session: Mutex::new(session),
         input_name: "input".into(),
+        half_input: false,
         scale: 2,
     };
     model.run(&Image32::new(16, 16)).map(|_| ())
@@ -215,9 +248,11 @@ impl Backend for OrtBackend {
                 path.display()
             )));
         }
+        let half_input = element(session.inputs()[0].dtype()) == Element::F16;
         let mut model = OrtModel {
             session: Mutex::new(session),
             input_name,
+            half_input,
             scale: scale_hint.unwrap_or(0),
         };
         if scale_hint.is_none() {
@@ -230,6 +265,8 @@ impl Backend for OrtBackend {
 struct OrtModel {
     session: Mutex<Session>,
     input_name: String,
+    /// The graph takes float16, so tiles are cast on the way in.
+    half_input: bool,
     scale: u32,
 }
 
@@ -237,20 +274,36 @@ impl OrtModel {
     /// Raw inference on `[1,3,H,W]`: returns (width, height, CHW data) of the first output.
     fn infer(&self, tile: &Image32) -> Result<(u32, u32, Vec<f32>)> {
         let shape = [1usize, 3, tile.height as usize, tile.width as usize];
-        let input =
-            TensorRef::from_array_view((shape, tile.data.as_slice())).map_err(backend_err)?;
+        let halves: Vec<f16> = if self.half_input {
+            tile.data.iter().map(|&v| f16::from_f32(v)).collect()
+        } else {
+            Vec::new()
+        };
         let mut session = self
             .session
             .lock()
             .map_err(|_| ScaleUpError::Backend("session mutex poisoned".into()))?;
-        let outputs = session
-            .run(::ort::inputs![self.input_name.as_str() => input])
-            .map_err(|e| ScaleUpError::Model(e.to_string()))?;
-        let (out_shape, data) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| ScaleUpError::Model(e.to_string()))?;
+        let name = self.input_name.as_str();
+        let outputs = if self.half_input {
+            let input =
+                TensorRef::from_array_view((shape, halves.as_slice())).map_err(backend_err)?;
+            session.run(::ort::inputs![name => input])
+        } else {
+            let input =
+                TensorRef::from_array_view((shape, tile.data.as_slice())).map_err(backend_err)?;
+            session.run(::ort::inputs![name => input])
+        }
+        .map_err(|e| ScaleUpError::Model(e.to_string()))?;
+        let model_err = |e: ::ort::Error| ScaleUpError::Model(e.to_string());
+        let (out_shape, data) = if element(outputs[0].dtype()) == Element::F16 {
+            let (shape, data) = outputs[0].try_extract_tensor::<f16>().map_err(model_err)?;
+            (shape, data.iter().map(|v| v.to_f32()).collect())
+        } else {
+            let (shape, data) = outputs[0].try_extract_tensor::<f32>().map_err(model_err)?;
+            (shape, data.to_vec())
+        };
         match **out_shape {
-            [1, 3, h, w] if h > 0 && w > 0 => Ok((w as u32, h as u32, data.to_vec())),
+            [1, 3, h, w] if h > 0 && w > 0 => Ok((w as u32, h as u32, data)),
             ref other => Err(ScaleUpError::Model(format!(
                 "expected output shape [1,3,H,W], got {other:?}"
             ))),
@@ -300,6 +353,7 @@ impl Model for OrtModel {
 mod tests {
     use super::*;
     use crate::backend::fake::NearestModel;
+    use crate::backend::test_onnx;
     use std::path::PathBuf;
 
     fn fixture() -> PathBuf {
@@ -341,6 +395,39 @@ mod tests {
             model.run(&ramp(4, 4)),
             Err(ScaleUpError::Model(_))
         ));
+    }
+
+    #[test]
+    fn float16_models_are_fed_and_read_by_casting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("half.onnx");
+        std::fs::write(
+            &path,
+            test_onnx::model(test_onnx::FLOAT16, &[&[1, 3, -1, -1]]),
+        )
+        .unwrap();
+        let backend = OrtBackend::new(DevicePreference::Cpu).unwrap();
+        let model = backend.load_model(&path, None).unwrap();
+        assert_eq!(model.scale(), 1);
+        let img = ramp(5, 4);
+        let out = model.run(&img).unwrap();
+        assert_eq!((out.width, out.height), (5, 4));
+        for (a, b) in out.data.iter().zip(&img.data) {
+            assert!((a - b).abs() < 1e-3, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn inspection_reads_the_required_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two.onnx");
+        let shape: &[i64] = &[1, 3, 64, -1];
+        std::fs::write(&path, test_onnx::model(test_onnx::FLOAT, &[shape, shape])).unwrap();
+        let info = InputInfo {
+            element: Element::F32,
+            shape: shape.to_vec(),
+        };
+        assert_eq!(inspect_inputs(&path).unwrap(), [info.clone(), info]);
     }
 
     #[test]

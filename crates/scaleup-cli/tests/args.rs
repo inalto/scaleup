@@ -48,3 +48,46 @@ fn tile_overlap_flag_is_accepted() {
         .assert()
         .code(2);
 }
+
+#[test]
+fn width_and_height_conflict() {
+    // Both spellings of the command reject the pair before anything is read.
+    for command in [&[][..], &["upscale"][..]] {
+        scaleup()
+            .args(command)
+            .args(["-i", "x", "-o", "y", "-w", "100", "--height", "100"])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("cannot be used with"));
+    }
+}
+
+#[test]
+fn height_is_accepted_and_must_be_positive() {
+    scaleup()
+        .args(["-i", "definitely-missing.png", "-o", "out.png", "-g", "cpu"])
+        .args(["--height", "1080"])
+        .assert()
+        .code(2);
+    scaleup()
+        .args(["-i", "x", "-o", "y", "--height", "0"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("--height"));
+}
+
+#[test]
+fn sharpen_takes_0_to_100() {
+    for value in ["0", "100"] {
+        scaleup()
+            .args(["-i", "definitely-missing.png", "-o", "out.png", "-g", "cpu"])
+            .args(["--sharpen", value])
+            .assert()
+            .code(2);
+    }
+    scaleup()
+        .args(["-i", "x", "-o", "y", "--sharpen", "101"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("--sharpen"));
+}
