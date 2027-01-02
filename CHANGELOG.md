@@ -25,7 +25,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   progress with the time left. The window title shows the percentage.
 - App: keys for the before/after view (`0` fit, `1` 1:1, `+`/`-` zoom, hold `B` for the original, Left/Right
   for the split), Ctrl+Shift+O to open a folder, and a list of the shortcuts in the About window.
-- App: pasted images are saved in `Pictures/ScaleUP`; the history has **Show in folder**.
+- App: the results of a pasted image are saved in `Pictures/ScaleUP` unless an output folder is set; the
+  history has **Show in folder**.
 - macOS: the release build signs the app with a Developer ID certificate and has it notarized by Apple when
   the signing secrets are set in the repository (see `packaging/SIGNING.md`). Without them it is signed
   ad hoc as before, and the build says so.

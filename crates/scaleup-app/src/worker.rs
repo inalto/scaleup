@@ -141,6 +141,9 @@ pub enum WorkerEvent {
         done: usize,
         failed: usize,
     },
+    /// Sent before `AllDone` when files of a folder run were left as they were because their
+    /// output exists and Overwrite is off. They are counted in `done` as well.
+    Skipped(usize),
     /// The run ended at Stop. `failed` counts the files (or fills) that failed before it.
     Stopped {
         done: usize,
@@ -422,6 +425,8 @@ impl Place<'_> {
 /// How one file of a run ended. Its events are already sent.
 enum Outcome {
     Done,
+    /// The output exists and is not overwritten: nothing was written.
+    Skipped,
     /// This file failed; the run goes on. The caller reports it with `FileFailed`.
     Failed(String),
     Stopped,
@@ -987,7 +992,7 @@ impl Worker {
         }
         let files = jobs.len();
         let single = matches!(mode, Mode::Single(_));
-        let (mut done, mut failed) = (0, 0);
+        let (mut done, mut failed, mut skipped) = (0, 0, 0);
         for (index, job) in jobs.iter().enumerate() {
             self.inbox.poll(&cancel);
             if cancel.is_cancelled() {
@@ -1005,6 +1010,10 @@ impl Worker {
             };
             match self.run_one(place, job, settings, single, &cancel) {
                 Outcome::Done => done += 1,
+                Outcome::Skipped => {
+                    done += 1;
+                    skipped += 1;
+                }
                 Outcome::Failed(error) => {
                     self.emit(WorkerEvent::FileFailed {
                         input: job.input.clone(),
@@ -1026,6 +1035,9 @@ impl Worker {
                     return;
                 }
             }
+        }
+        if skipped > 0 {
+            self.emit(WorkerEvent::Skipped(skipped));
         }
         self.emit(WorkerEvent::AllDone { done, failed });
     }
@@ -1096,7 +1108,7 @@ impl Worker {
                 prefix: &prefix,
             };
             match self.run_one(place, &job, &s, true, &cancel) {
-                Outcome::Done => done += 1,
+                Outcome::Done | Outcome::Skipped => done += 1,
                 Outcome::Failed(e) | Outcome::NoInpainter(e) => {
                     self.emit(fail(e));
                     failed += 1;
@@ -1146,7 +1158,7 @@ impl Worker {
                 job.output.display()
             )));
             return match self.finished(job, settings, single) {
-                Ok(()) => Outcome::Done,
+                Ok(()) => Outcome::Skipped,
                 Err(e) => Outcome::Failed(e),
             };
         }
@@ -1796,6 +1808,16 @@ mod tests {
             WorkerEvent::FileDone { output, step: None } if *output == existing
         )));
         assert_eq!(std::fs::read(&existing).unwrap(), b"keep me");
+        // The app is told that nothing was written, so it does not say "Saved".
+        let end = &evs[evs.len() - 2..];
+        assert_eq!(
+            end,
+            [
+                WorkerEvent::Skipped(1),
+                WorkerEvent::AllDone { done: 1, failed: 0 }
+            ],
+            "{evs:?}"
+        );
     }
 
     #[test]

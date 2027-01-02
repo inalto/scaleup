@@ -810,6 +810,8 @@ pub struct AppState {
     pub devices: Vec<scaleup_core::DeviceInfo>,
     /// Message of the most recent failed file, for the end-of-run status.
     pub last_file_error: Option<String>,
+    /// Files of the running folder run left as they were because their output exists.
+    pub skipped_files: usize,
     /// Stop was pressed and the worker has not confirmed yet.
     pub stopping: bool,
     /// Size of the selected single image, once its preview is decoded; `None` for a folder.
@@ -903,11 +905,14 @@ fn reduce(state: &mut AppState, ev: WorkerEvent) -> Option<Toast> {
             state.last_file_error = Some(text);
             return Some(Toast::error(format!("{}: {error}", file_name(&input))));
         }
+        WorkerEvent::Skipped(files) => state.skipped_files = files,
         WorkerEvent::AllDone { done, failed } => {
             state.stopping = false;
+            let skipped = std::mem::take(&mut state.skipped_files).min(done);
+            let saved = done - skipped;
             let queue = std::mem::take(&mut state.fill_queue);
             let error = state.last_file_error.take();
-            match (&state.last_result, done, error) {
+            match (&state.last_result, saved, error) {
                 (Some(path), 1.., _) => state.status = Status::Done(path.clone()),
                 (_, _, Some(error)) => state.status = Status::Error(error),
                 _ => state.status = Status::Idle,
@@ -920,12 +925,21 @@ fn reduce(state: &mut AppState, ev: WorkerEvent) -> Option<Toast> {
                     Toast::success(text)
                 });
             }
+            let kept = match skipped {
+                0 => String::new(),
+                1 => ", 1 already exists and was kept".to_owned(),
+                n => format!(", {n} already exist and were kept"),
+            };
             return Some(if failed > 0 {
-                Toast::error(format!("{done} saved, {failed} failed"))
+                Toast::error(format!("{saved} saved, {failed} failed{kept}"))
+            } else if skipped > 0 && saved == 0 {
+                Toast::success(format!(
+                    "Nothing saved: the results already exist ({skipped}). Turn on Overwrite existing files to replace them"
+                ))
             } else {
                 Toast::success(match &state.last_result {
                     Some(path) if done == 1 => format!("Saved {}", file_name(path)),
-                    _ => format!("Saved {done} images"),
+                    _ => format!("Saved {saved} images{kept}"),
                 })
             });
         }
@@ -1420,6 +1434,31 @@ mod tests {
         let mut st = AppState::default();
         let toast = apply_event(&mut st, WorkerEvent::AllDone { done: 2, failed: 0 }).unwrap();
         assert_eq!(toast.text, "Saved 2 images");
+        // Files left as they were are not called saved.
+        let mut end = |skipped, done, failed| {
+            st.last_result = Some(PathBuf::from("out/a_4x.png"));
+            apply_event(&mut st, WorkerEvent::Skipped(skipped));
+            let toast = apply_event(&mut st, WorkerEvent::AllDone { done, failed }).unwrap();
+            assert_eq!(st.skipped_files, 0, "the count does not reach the next run");
+            (toast.text, matches!(st.status, Status::Done(_)))
+        };
+        assert_eq!(
+            end(3, 5, 0),
+            ("Saved 2 images, 3 already exist and were kept".into(), true)
+        );
+        assert_eq!(
+            end(1, 3, 1),
+            (
+                "2 saved, 1 failed, 1 already exists and was kept".into(),
+                true
+            )
+        );
+        let (text, done) = end(4, 4, 0);
+        assert!(
+            text.starts_with("Nothing saved: the results already exist (4)"),
+            "{text}"
+        );
+        assert!(!done, "the status does not say Saved either");
         // A stopped queue says what became of its fills; an ordinary stopped run has no toast.
         let stop = |fill_queue, done, failed| {
             let mut st = AppState {
