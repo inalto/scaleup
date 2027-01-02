@@ -1574,7 +1574,7 @@ mod tests {
         harness.state_mut().0.settings.scale = None;
         harness.state_mut().0.settings.format = "jpg".into();
         harness.run_steps(2);
-        harness.get_by_label("Turn on Extend canvas or choose a scale");
+        harness.get_by_label("Turn on Extend canvas or choose a size");
         // An extension that cannot be made: the line says so, the section says it too.
         harness.state_mut().0.settings = Settings {
             extend_enabled: true,

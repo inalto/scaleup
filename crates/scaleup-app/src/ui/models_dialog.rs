@@ -142,7 +142,7 @@ impl ModelsDialog {
         busy: bool,
         action: &mut Option<DialogAction>,
     ) {
-        // An inpainting model says what it suits under its name, as the pickers do.
+        // A model of the catalogue says what it suits under its name, as the pickers do.
         ui.vertical(|ui| {
             ui.set_max_width(GOOD_FOR_WIDTH);
             ui.label(&e.name).on_hover_text(&e.id);

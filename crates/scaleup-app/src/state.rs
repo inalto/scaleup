@@ -290,7 +290,7 @@ impl Settings {
     /// the selected single image, as for [`Settings::extend_summary`].
     pub fn start_blocker(&self, source: Option<[u32; 2]>) -> Option<String> {
         if !self.upscales() && !self.extend_enabled {
-            return Some("Turn on Extend canvas or choose a scale".into());
+            return Some("Turn on Extend canvas or choose a size".into());
         }
         // Whether the sizes can be made does not depend on the model.
         match self.extend_summary(source, None) {
@@ -1608,6 +1608,34 @@ mod tests {
         assert_eq!(s.size_choice(), SizeChoice::Width(1000));
     }
 
+    /// The whole settings file 0.5.0 writes, every field away from its default: nothing is lost,
+    /// and the settings that came later are off.
+    #[test]
+    fn a_settings_file_of_0_5_0_loads_whole() {
+        let old = r##"{"model_id":"4x-UltraSharp","scale":null,"use_width":true,"width":1000,
+            "format":"jpg","quality":80,"tile":256,"gpu":"cpu","tta":true,"double":true,
+            "overwrite":true,"output_dir":"out","show_nc_models":true,"extend_enabled":true,
+            "extend_mode":"percent","extend_left":1.5,"extend_top":2.0,"extend_right":3.0,
+            "extend_bottom":4.0,"extend_linked":false,"extend_aspect":[4,3],
+            "extend_fill":"#102030","extend_model":"lama-manga","hub":{"scales":[1,4],
+            "content":["anime"],"commercial_only":false,"runnable_only":false,"arch":"dat"}}"##;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(s.size_choice(), SizeChoice::Width(1000));
+        // Written again, every old field has its old value, and only the new ones are added.
+        let mut now = serde_json::to_value(&s).unwrap();
+        let now = now.as_object_mut().unwrap();
+        for (key, value) in [
+            ("use_height", serde_json::json!(false)),
+            ("height", serde_json::json!(1080)),
+            ("use_model_scale", serde_json::json!(false)),
+            ("sharpen", serde_json::json!(0)),
+        ] {
+            assert_eq!(now.remove(key), Some(value), "{key}");
+        }
+        let old: serde_json::Value = serde_json::from_str(old).unwrap();
+        assert_eq!(now, old.as_object().unwrap());
+    }
+
     #[test]
     fn each_size_choice_is_the_only_one_and_reaches_the_core() {
         let mut s = Settings::default();
@@ -1964,7 +1992,7 @@ mod tests {
         s.scale = None;
         assert_eq!(
             s.start_blocker(None).as_deref(),
-            Some("Turn on Extend canvas or choose a scale")
+            Some("Turn on Extend canvas or choose a size")
         );
         s.extend_enabled = true;
         assert_eq!(s.start_blocker(Some([100, 100])), None);

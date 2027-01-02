@@ -66,7 +66,7 @@ pub(super) fn load(sd: &StateDict) -> Result<ArchSpec> {
     let scale = (out / 3).isqrt();
     if scale == 0 || 3 * scale * scale != out {
         return Err(ScaleUpError::Model(format!(
-            "RealPLKSR: {last} has {out} output channels, expected 3 · scale²"
+            "RealPLKSR: {last} has {out} output channels, expected 3 × scale × scale"
         )));
     }
     let lk = LK[0];

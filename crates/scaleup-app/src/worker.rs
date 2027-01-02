@@ -1566,6 +1566,117 @@ mod tests {
         assert!(matches!(evs.last(), Some(WorkerEvent::Error(_))), "{evs:?}");
     }
 
+    /// A catalogue of one 1× model that is downloaded: the 2× fixture with its factors set to 1,
+    /// so its output is its input. The id does not say the scale.
+    fn clean_up_worker(dir: &Path) -> WorkerHandle {
+        let mut onnx = std::fs::read(fixture()).unwrap();
+        let factors = [1f32, 1.0, 2.0, 2.0].map(f32::to_le_bytes).concat();
+        let at = onnx
+            .windows(factors.len())
+            .position(|w| w == factors)
+            .expect("the scales of the fixture");
+        onnx[at..at + factors.len()].copy_from_slice(&[1f32; 4].map(f32::to_le_bytes).concat());
+        let models = dir.join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(models.join("dejpg.onnx"), onnx).unwrap();
+        let entry = ModelEntry {
+            id: "dejpg".into(),
+            name: "DeJPG".into(),
+            scale: 1,
+            ..Registry::with_dir(models.clone())
+                .get("1xDeJPG_realplksr_otf")
+                .unwrap()
+                .clone()
+        };
+        spawn(Registry::from_entries(vec![entry], models), "cpu")
+    }
+
+    #[test]
+    fn a_clean_up_model_runs_at_every_size() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("photos");
+        std::fs::create_dir(&dir).unwrap();
+        let input = dir.join("a.png");
+        // Several tiles each way.
+        write_png(&input, 100);
+        let before = image::open(&input).unwrap().into_rgba8();
+        let h = clean_up_worker(d.path());
+        let with = |size| {
+            let mut s = Settings {
+                model_id: "dejpg".into(),
+                ..settings(d.path())
+            };
+            s.set_size(size);
+            s
+        };
+        let run = |s: Settings| {
+            let evs = run_single(&h, &input, s);
+            let [step] = steps(&evs)[..] else {
+                panic!("{evs:?}")
+            };
+            step.clone()
+        };
+        let file = |step: &Step| {
+            let name = step.output.file_name().unwrap();
+            name.to_str().unwrap().to_owned()
+        };
+
+        // Its own size, in one pass and in two: the image as the model leaves it.
+        for double in [false, true] {
+            let step = run(Settings {
+                double,
+                overwrite: true,
+                ..with(SizeChoice::Model)
+            });
+            assert_eq!(step.label, "Upscale 1× · DeJPG");
+            assert_eq!(file(&step), "a_scaleup_1x_dejpg.png");
+            assert_eq!(step.result_size, [100, 100]);
+            let after = image::open(&step.output).unwrap().into_rgba8();
+            assert!(after == before, "double {double}: pixels differ");
+        }
+        // Any other size is made by resampling.
+        for (size, label, name, px) in [
+            (SizeChoice::Scale(2), "2×", "2x", 200),
+            (SizeChoice::Width(50), "50 px wide", "50px", 50),
+            (SizeChoice::Height(150), "150 px high", "h150px", 150),
+        ] {
+            let step = run(with(size));
+            assert_eq!(step.label, format!("Upscale {label} · DeJPG"));
+            assert_eq!(file(&step), format!("a_scaleup_{name}_dejpg.png"));
+            assert_eq!(step.result_size, [px, px]);
+        }
+        // After an extension, the canvas is what it keeps the size of.
+        let mut s = Settings {
+            model_id: "dejpg".into(),
+            ..extend_settings(d.path(), "mirror", 10.0)
+        };
+        s.set_size(SizeChoice::Model);
+        let step = run(s);
+        assert_eq!(step.result_size, [120, 120]);
+        assert_eq!(file(&step), "a_scaleup_ext_mirror_1x_dejpg.png");
+
+        // A folder.
+        let out = d.path().join("out");
+        h.tx.send(UiMsg::Start {
+            mode: Mode::Batch(dir),
+            settings: Box::new(Settings {
+                output_dir: Some(out.clone()),
+                ..with(SizeChoice::Model)
+            }),
+        })
+        .unwrap();
+        let evs = until_end(&h);
+        assert!(
+            matches!(
+                evs.last(),
+                Some(WorkerEvent::AllDone { done: 1, failed: 0 })
+            ),
+            "{evs:?}"
+        );
+        let after = image::open(out.join("a_scaleup_1x_dejpg.png")).unwrap();
+        assert!(after.into_rgba8() == before);
+    }
+
     #[test]
     fn sharpening_changes_the_pixels_of_the_result() {
         let d = tempfile::tempdir().unwrap();
@@ -2825,7 +2936,7 @@ mod tests {
         .unwrap();
         let evs = until_end(&h);
         assert!(
-            matches!(evs.last(), Some(WorkerEvent::Error(e)) if e.contains("choose a scale")),
+            matches!(evs.last(), Some(WorkerEvent::Error(e)) if e.contains("choose a size")),
             "{evs:?}"
         );
     }

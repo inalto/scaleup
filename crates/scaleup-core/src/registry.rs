@@ -765,6 +765,7 @@ mod tests {
     }
     use crate::ScaleUpError;
     use sha2::{Digest, Sha256};
+    use std::collections::HashSet;
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -1162,6 +1163,61 @@ mod tests {
             let text = std::fs::read_to_string(licenses.join(format!("{}.txt", e.id)))
                 .unwrap_or_else(|err| panic!("{}: {err}", e.id));
             assert!(text.starts_with(&format!("Model: {} — ", e.id)), "{}", e.id);
+        }
+    }
+
+    /// What a slip in one entry of the manifest would break: the download, the check of its
+    /// sha256, or what the user is told about the licence.
+    #[test]
+    fn manifest_entries_are_consistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let licenses = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/licenses");
+        let (mut ids, mut urls, mut hashes) = (HashSet::new(), HashSet::new(), HashSet::new());
+        for e in Registry::with_dir(dir.path().to_path_buf()).entries() {
+            let id = e.id.as_str();
+            assert!(ids.insert(id.to_lowercase()), "{id}: id used twice");
+            assert!(urls.insert(e.url.clone()), "{id}: URL used twice");
+            assert!(hashes.insert(e.sha256.clone()), "{id}: sha256 used twice");
+            assert!(
+                e.sha256.len() == 64
+                    && e.sha256.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+                "{id}: {}",
+                e.sha256
+            );
+            assert!(e.size_bytes > 1_000_000, "{id}: {} bytes", e.size_bytes);
+            // Our release names its files after the id; elsewhere the commit is pinned.
+            let ours =
+                format!("https://github.com/inalto/scaleup/releases/download/models-v1/{id}.onnx");
+            let pinned = e
+                .url
+                .strip_prefix("https://huggingface.co/")
+                .and_then(|rest| rest.split_once("/resolve/"))
+                .and_then(|(_, rest)| rest.split_once('/'))
+                .is_some_and(|(commit, _)| {
+                    commit.len() == 40 && commit.chars().all(|c| c.is_ascii_hexdigit())
+                });
+            assert!(e.url == ours || pinned, "{id}: {}", e.url);
+            assert!((1..=4).contains(&e.scale), "{id}: scale {}", e.scale);
+            if e.kind == ModelKind::Upscale {
+                // The command line names results by the id.
+                assert_eq!(scale_from_name(id), e.scale, "{id}");
+            }
+            assert_eq!(e.commercial, !e.license.contains("-NC"), "{id}");
+            // The text is that of the licence the entry names.
+            let title = match e.license.as_str() {
+                "BSD-3-Clause" => "BSD 3-Clause License",
+                "CC-BY-4.0" => "Attribution 4.0 International",
+                "CC-BY-SA-4.0" => "Attribution-ShareAlike 4.0 International",
+                "CC-BY-NC-SA-4.0" => "Attribution-NonCommercial-ShareAlike 4.0 International",
+                "MIT" => "MIT License",
+                "Apache-2.0" => "Apache License",
+                other => panic!("{id}: no title known for {other}"),
+            };
+            let text = std::fs::read_to_string(licenses.join(format!("{id}.txt"))).unwrap();
+            assert!(
+                text.lines().any(|l| l.trim() == title),
+                "{id}: no '{title}'"
+            );
         }
     }
 

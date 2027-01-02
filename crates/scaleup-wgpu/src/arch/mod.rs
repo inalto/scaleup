@@ -216,7 +216,7 @@ fn scale_and_out(key: &str, x: u32, in_ch: u32) -> Result<(u32, u32)> {
         })
         .ok_or_else(|| {
             ScaleUpError::Model(format!(
-                "{key}: {x} channels is not scale² · out_nc for out_nc in [{in_ch}, 3, 4, 1]"
+                "{key}: {x} channels is not scale × scale × out_nc for out_nc in [{in_ch}, 3, 4, 1]"
             ))
         })
 }
