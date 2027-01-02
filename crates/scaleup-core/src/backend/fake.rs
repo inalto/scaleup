@@ -1,5 +1,7 @@
 //! Deterministic fakes for tests: a nearest-neighbour upscaler and a mean-colour inpainter.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use crate::backend::{Inpainter, Model};
 use crate::image32::Image32;
 use crate::{Result, ScaleUpError};
@@ -70,6 +72,46 @@ impl Model for NearestModel {
                     out.set(c, x, y, tile.get(c, x / s, y / s));
                 }
             }
+        }
+        Ok(out)
+    }
+}
+
+/// [`NearestModel`] plus a constant that changes from one run to the next (0, [`Self::TONE`], 0, ...),
+/// like a network whose normalisation depends on the whole tile.
+#[derive(Debug)]
+pub struct TileToneModel {
+    scale: u32,
+    blends: bool,
+    runs: AtomicU32,
+}
+
+impl TileToneModel {
+    /// What every second run adds.
+    pub const TONE: f32 = 0.2;
+
+    pub fn new(scale: u32, blends: bool) -> Self {
+        Self {
+            scale,
+            blends,
+            runs: AtomicU32::new(0),
+        }
+    }
+}
+
+impl Model for TileToneModel {
+    fn scale(&self) -> u32 {
+        self.scale
+    }
+
+    fn blends(&self) -> bool {
+        self.blends
+    }
+
+    fn run(&self, tile: &Image32) -> Result<Image32> {
+        let mut out = NearestModel { scale: self.scale }.run(tile)?;
+        if self.runs.fetch_add(1, Ordering::Relaxed) % 2 == 1 {
+            out.data.iter_mut().for_each(|v| *v += Self::TONE);
         }
         Ok(out)
     }

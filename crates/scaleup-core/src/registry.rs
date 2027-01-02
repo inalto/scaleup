@@ -169,6 +169,16 @@ impl ModelEntry {
             _ => None,
         }
     }
+
+    /// Whether the tiles of this architecture need blending (see [`crate::Model::blends`]): RealPLKSR
+    /// normalises over its whole input unless it was trained with layer norm. The entry does not say
+    /// which, so all of them blend; for one with layer norm that only mixes tiles that already agree.
+    pub fn blends(&self) -> bool {
+        // The DySample variant differs in the upsampler alone.
+        ["realplksr", "realplksr-dysample"]
+            .iter()
+            .any(|a| self.arch.eq_ignore_ascii_case(a))
+    }
 }
 
 #[derive(Deserialize)]
@@ -818,6 +828,22 @@ mod tests {
         // From the receptive radius of its 17x17 kernels, as the wgpu graph gives it.
         assert_eq!(arch("realplksr").preferred_overlap(), Some(64));
         assert_eq!(arch("RealPLKSR").preferred_overlap(), Some(64));
+    }
+
+    #[test]
+    fn realplksr_entries_blend_their_tiles() {
+        let arch = |a: &str| ModelEntry {
+            arch: a.into(),
+            ..entry("m", String::new(), String::new())
+        };
+        for a in ["realplksr", "RealPLKSR", "realplksr-dysample"] {
+            assert!(arch(a).blends(), "{a}");
+        }
+        for a in [
+            "RRDBNet", "esrgan", "SPAN", "compact", "dat", "onnx", "plksr",
+        ] {
+            assert!(!arch(a).blends(), "{a}");
+        }
     }
 
     fn installed_model(

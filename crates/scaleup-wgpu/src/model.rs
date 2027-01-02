@@ -45,6 +45,15 @@ fn overlap_for(graph: &Graph) -> u32 {
     }
 }
 
+/// Whether `graph` normalises over its whole input, which makes its output depend on the tile:
+/// RealPLKSR without layer norm.
+fn normalises_whole_input(graph: &Graph) -> bool {
+    graph
+        .layers
+        .iter()
+        .any(|l| matches!(l.kind, LayerKind::GroupNorm { .. }))
+}
+
 /// A network (from an ncnn file or a state dict) ready to run on one device.
 pub struct GraphModel {
     graph: Graph,
@@ -103,6 +112,10 @@ impl Model for GraphModel {
     /// From the receptive radius, see [`overlap_for`]: the file does not name its architecture.
     fn preferred_overlap(&self) -> u32 {
         overlap_for(&self.graph)
+    }
+
+    fn blends(&self) -> bool {
+        normalises_whole_input(&self.graph)
     }
 
     fn run(&self, tile: &Image32) -> Result<Image32> {
@@ -204,6 +217,21 @@ mod tests {
         assert_eq!(overlap_for(&conv_chain(13, 17)), 64);
         assert_eq!(overlap_for(&conv_chain(4, 17)), 32);
         assert_eq!(overlap_for(&conv_chain(6, 17)), 48);
+    }
+
+    #[test]
+    fn only_group_norm_networks_blend_their_tiles() {
+        for (name, blends) in [
+            ("tiny_realplksr_gn.pth", true),
+            ("tiny_realplksr_gn_ea.pth", true),
+            ("tiny_realplksr_ln.pth", false),
+            ("tiny_realplksr_ln_ea.pth", false),
+            ("tiny_compact.pth", false),
+            ("tiny_esrgan.pth", false),
+        ] {
+            let (graph, _) = crate::load_graph(&sd_fixture(name)).unwrap();
+            assert_eq!(super::normalises_whole_input(&graph), blends, "{name}");
+        }
     }
 
     #[test]

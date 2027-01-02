@@ -135,6 +135,13 @@ pub trait Model: Send + Sync {
     fn preferred_overlap(&self) -> u32 {
         64
     }
+    /// Whether the value of a pixel depends on the whole tile, not only on what surrounds it (a
+    /// network that normalises over its whole input), so that neighbouring tiles disagree however
+    /// large the overlap. Such tiles are blended into each other instead of cut at a line, see
+    /// [`crate::tiling::run_tiled_into`].
+    fn blends(&self) -> bool {
+        false
+    }
     /// Output dimensions are input dimensions × [`Model::scale`].
     fn run(&self, tile: &Image32) -> Result<Image32>;
 }

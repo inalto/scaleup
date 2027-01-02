@@ -34,13 +34,16 @@ pub struct FileJob {
     pub extend: Option<ExtendOptions>,
 }
 
-/// A model whose catalogue entry names the overlap: the ONNX file itself does not say what it is.
-struct WithOverlap {
+/// A model with what its catalogue entry knows about tiling it: the ONNX file itself does not say
+/// what it is.
+struct FromCatalogue {
     inner: Box<dyn Model>,
-    overlap: u32,
+    /// `None` = what the model says.
+    overlap: Option<u32>,
+    blends: bool,
 }
 
-impl Model for WithOverlap {
+impl Model for FromCatalogue {
     fn scale(&self) -> u32 {
         self.inner.scale()
     }
@@ -55,6 +58,11 @@ impl Model for WithOverlap {
 
     fn preferred_overlap(&self) -> u32 {
         self.overlap
+            .unwrap_or_else(|| self.inner.preferred_overlap())
+    }
+
+    fn blends(&self) -> bool {
+        self.blends
     }
 
     fn run(&self, tile: &Image32) -> Result<Image32> {
@@ -143,7 +151,7 @@ impl Upscaler {
         model: &str,
         download_progress: &mut dyn FnMut(u64, u64),
     ) -> Result<Box<dyn Model>> {
-        let (path, scale, overlap) = match self.registry.get(model) {
+        let (path, scale, entry) = match self.registry.get(model) {
             Some(entry) if entry.kind == ModelKind::Inpaint => {
                 return Err(ScaleUpError::InvalidOption(format!(
                     "'{model}' is an inpainting model for canvas extension, not an upscaler; \
@@ -153,7 +161,7 @@ impl Upscaler {
             Some(entry) => (
                 self.registry.ensure(model, download_progress)?,
                 Some(entry.scale),
-                entry.preferred_overlap(),
+                Some(entry),
             ),
             None => {
                 let resolved = self.registry.resolve(model)?;
@@ -163,10 +171,16 @@ impl Upscaler {
         let backend = self.backend_for(&path)?;
         let model = backend.load_model(&path, scale)?;
         *self.active.lock().unwrap_or_else(|e| e.into_inner()) = backend.device().clone();
-        Ok(match overlap {
-            Some(overlap) => Box::new(WithOverlap {
+        Ok(match entry {
+            Some(entry) => Box::new(FromCatalogue {
+                overlap: entry.preferred_overlap(),
+                // The extra backend reads the kind of normalisation from the file.
+                blends: if is_extra_backend_model(&path) {
+                    model.blends()
+                } else {
+                    entry.blends()
+                },
                 inner: model,
-                overlap,
             }),
             None => model,
         })
@@ -668,12 +682,142 @@ mod tests {
     }
 
     #[test]
-    fn catalogue_model_uses_the_overlap_of_its_architecture() {
+    fn catalogue_model_is_tiled_as_its_architecture_needs() {
+        for (arch, overlap, blends) in [
+            ("SPAN", 16, false),
+            ("RealPLKSR", 64, true),
+            // No measured overlap: the safe one.
+            ("realplksr-dysample", 64, true),
+            ("dat", 64, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let registry =
+                Registry::from_entries(vec![nearest2x_entry("m", arch)], dir.path().to_path_buf());
+            std::fs::copy(fixture(), registry.local_path("m")).unwrap();
+            let up = Upscaler::new(DevicePreference::Cpu, registry).unwrap();
+            let model = up.load("m", &mut |_, _| {}).unwrap();
+            assert_eq!(model.preferred_overlap(), overlap, "{arch}");
+            assert_eq!(model.blends(), blends, "{arch}");
+            assert_eq!(model.scale(), 2);
+        }
+    }
+
+    /// On real weights: how much the error against a one-tile run jumps where two tiles meet, with
+    /// and without blending.
+    #[test]
+    #[ignore = "needs a RealPLKSR (GroupNorm) ONNX file; run with: SCALEUP_REALPLKSR=<path> cargo test -p scaleup-core --lib real_realplksr -- --ignored --nocapture"]
+    fn real_realplksr_tiles_meet_without_a_line() {
+        use crate::tiling::run_tiled;
+        struct Blended<'a>(&'a dyn Model, bool);
+        impl Model for Blended<'_> {
+            fn scale(&self) -> u32 {
+                self.0.scale()
+            }
+            fn input_multiple(&self) -> u32 {
+                self.0.input_multiple()
+            }
+            fn blends(&self) -> bool {
+                self.1
+            }
+            fn run(&self, tile: &Image32) -> Result<Image32> {
+                self.0.run(tile)
+            }
+        }
+        let path = std::env::var("SCALEUP_REALPLKSR").expect("SCALEUP_REALPLKSR names the file");
         let dir = tempfile::tempdir().unwrap();
-        let entry = crate::registry::ModelEntry {
-            id: "span".into(),
-            name: "span".into(),
-            arch: "SPAN".into(),
+        let model = cpu_upscaler(dir.path())
+            .load(&path, &mut |_, _| {})
+            .unwrap();
+        // Dark and smooth on the left, bright and textured on the right, so tile statistics differ.
+        let mut img = Image32::new(192, 128);
+        for c in 0..3 {
+            for y in 0..128 {
+                for x in 0..192 {
+                    let (fx, fy) = (x as f32, y as f32);
+                    let texture = (fx * 0.9 + c as f32).sin() * (fy * 0.7).cos();
+                    img.set(c, x, y, 0.1 + fx / 192.0 * (0.6 + 0.25 * texture));
+                }
+            }
+        }
+        let whole = model.run(&img).unwrap();
+        let s = model.scale();
+        // Tile 128 with overlap 32: keep columns meet at 64 and 128. Returns the mean jump there, and
+        // at columns in the middle of the tiles, where only the detail differs.
+        let jumps = |blends: bool| {
+            let out = run_tiled(
+                &Blended(model.as_ref(), blends),
+                &img,
+                128,
+                32,
+                &mut |_, _| true,
+            )
+            .unwrap();
+            let error = |x, y| out.get(1, x, y) - whole.get(1, x, y);
+            let mean = |columns: [u32; 2]| {
+                let sum: f32 = columns
+                    .iter()
+                    .flat_map(|&x| (0..out.height).map(move |y| (x, y)))
+                    .map(|(x, y)| (error(x, y) - error(x - 1, y)).abs())
+                    .sum();
+                255.0 * sum / (2 * out.height) as f32
+            };
+            (mean([64 * s, 128 * s]), mean([32 * s, 96 * s]))
+        };
+        let ((cut, inside), (blended, _)) = (jumps(false), jumps(true));
+        println!(
+            "mean jump in levels: cut {cut:.3}, blended {blended:.3}, inside the tiles {inside:.3}"
+        );
+        // Detail differs everywhere; the line is what the seams have on top of that.
+        assert!(blended - inside < (cut - inside) / 2.0);
+    }
+
+    /// Both passes blend, and the progress is that of a model that does not.
+    #[test]
+    fn double_upscale_blends_both_passes() {
+        use crate::backend::fake::TileToneModel;
+        let dir = tempfile::tempdir().unwrap();
+        let up = cpu_upscaler(dir.path());
+        let img = image::RgbaImage::from_pixel(150, 40, image::Rgba([100, 100, 100, 255]));
+        let opts = UpscaleOptions {
+            tile_size: 64,
+            tile_overlap: Some(16),
+            ..Default::default()
+        };
+        let run = |blends: bool| {
+            let mut tiles = Vec::new();
+            let out = up
+                .upscale_twice(
+                    &TileToneModel::new(2, blends),
+                    &img,
+                    &opts,
+                    &mut |p| {
+                        if let Progress::Tiles { done, total } = p {
+                            tiles.push((done, total));
+                        }
+                    },
+                    &CancelToken::new(),
+                )
+                .unwrap();
+            assert_eq!(out.dimensions(), (600, 160));
+            let step = (1..600)
+                .map(|x| out.get_pixel(x, 20)[0].abs_diff(out.get_pixel(x - 1, 20)[0]))
+                .max()
+                .unwrap();
+            (step, tiles)
+        };
+        let ((hard, hard_tiles), (soft, soft_tiles)) = (run(false), run(true));
+        assert!(hard >= 45, "{hard}");
+        // 51 levels over 16 output pixels in the second pass, half of that per pixel in the first.
+        assert!(soft <= 6, "{soft}");
+        assert_eq!(hard_tiles, soft_tiles);
+    }
+
+    /// The nearest-2x fixture as a catalogue model of architecture `arch`.
+    fn nearest2x_entry(id: &str, arch: &str) -> crate::registry::ModelEntry {
+        crate::registry::ModelEntry {
+            id: id.into(),
+            name: id.into(),
+            arch: arch.into(),
             scale: 2,
             license: "MIT".into(),
             commercial: true,
@@ -687,13 +831,7 @@ mod tests {
             kind: ModelKind::Upscale,
             good_for: String::new(),
             layout: InpaintLayout::default(),
-        };
-        let registry = Registry::from_entries(vec![entry], dir.path().to_path_buf());
-        std::fs::copy(fixture(), registry.local_path("span")).unwrap();
-        let up = Upscaler::new(DevicePreference::Cpu, registry).unwrap();
-        let model = up.load("span", &mut |_, _| {}).unwrap();
-        assert_eq!(model.preferred_overlap(), 16);
-        assert_eq!(model.scale(), 2);
+        }
     }
 
     #[test]

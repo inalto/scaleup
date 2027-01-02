@@ -156,7 +156,8 @@ pub fn upscale(
     let total = per_pass * if has_alpha { 2 } else { 1 };
 
     progress(Progress::Phase(Phase::Upscaling));
-    // Tiles are written straight into the 8-bit output, so peak memory is the output plus one tile.
+    // Tiles are written straight into the 8-bit output, so peak memory is the output plus one tile,
+    // or plus one row of tiles for a model whose tiles are blended.
     let s = model.scale();
     let mut out =
         RgbaImage::from_pixel(w * s, h * s, Rgba([0, 0, 0, uniform_alpha.unwrap_or(255)]));
@@ -435,6 +436,75 @@ mod tests {
             let mut out = NearestModel { scale: 2 }.run(tile)?;
             out.data.iter_mut().for_each(|v| *v += 3.0 / 255.0);
             Ok(out)
+        }
+    }
+
+    /// Blending concerns what differs between tiles: an exact model gives the same bytes either way.
+    #[test]
+    fn blending_an_exact_model_changes_nothing() {
+        struct Blended;
+        impl Model for Blended {
+            fn scale(&self) -> u32 {
+                2
+            }
+            fn blends(&self) -> bool {
+                true
+            }
+            fn run(&self, tile: &Image32) -> Result<Image32> {
+                NearestModel { scale: 2 }.run(tile)
+            }
+        }
+        let img = RgbaImage::from_fn(150, 97, |x, y| {
+            Rgba([(x * 9) as u8, (y * 5) as u8, (x * y) as u8, (x + y) as u8])
+        });
+        for tta in [false, true] {
+            let opts = UpscaleOptions {
+                tile_size: 64,
+                tta,
+                ..Default::default()
+            };
+            let run = |model: &dyn Model| {
+                let mut events = Vec::new();
+                let out = upscale(
+                    model,
+                    &img,
+                    &opts,
+                    &mut |p| events.push(p),
+                    &CancelToken::new(),
+                )
+                .unwrap();
+                (out, events)
+            };
+            assert_eq!(run(&Blended), run(&NearestModel { scale: 2 }), "tta {tta}");
+        }
+    }
+
+    #[test]
+    fn colour_and_alpha_passes_are_both_blended() {
+        use crate::backend::fake::TileToneModel;
+        // One differing pixel gives the alpha its own pass; the row looked at is flat.
+        let mut img = RgbaImage::from_pixel(150, 40, Rgba([100, 100, 100, 100]));
+        img.put_pixel(0, 0, Rgba([100, 100, 100, 101]));
+        let opts = UpscaleOptions {
+            tile_size: 64,
+            ..Default::default()
+        };
+        let largest_step = |blends: bool, channel: usize| {
+            let model = TileToneModel::new(2, blends);
+            let out = upscale(&model, &img, &opts, &mut |_| {}, &CancelToken::new()).unwrap();
+            (1..out.width())
+                .map(|x| {
+                    let at = |x| out.get_pixel(x, 20)[channel];
+                    at(x).abs_diff(at(x - 1))
+                })
+                .max()
+                .unwrap()
+        };
+        for channel in [0, 3] {
+            assert_eq!(largest_step(false, channel), 51, "channel {channel}");
+            // 51 levels over a ramp of 16 output pixels, and the rounding.
+            let blended = largest_step(true, channel);
+            assert!((1..=4).contains(&blended), "channel {channel}: {blended}");
         }
     }
 
