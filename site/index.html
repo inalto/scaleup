@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ScaleUP: AI image upscaler written in Rust</title>
-<meta name="description" content="ScaleUP is a free AI image upscaler written in Rust: a command line and a desktop app that run Real-ESRGAN-family models on your GPU.">
+<meta name="description" content="ScaleUP is a free AI image upscaler written in Rust: a command line and a desktop app that run super-resolution models (Real-ESRGAN, Nomos, RealPLKSR and others) on your GPU.">
 <meta property="og:title" content="ScaleUP">
 <meta property="og:description" content="AI image upscaler, written in Rust. Command line and desktop app.">
 <meta property="og:image" content="https://inalto.github.io/scaleup/img/social-card.png">
@@ -97,7 +97,7 @@
       <h1>ScaleUP</h1>
     </div>
     <p class="tag">AI image upscaler, written in Rust</p>
-    <p class="lead">A command line and a desktop app that run Real-ESRGAN-family super-resolution models on your
+    <p class="lead">A command line and a desktop app that run AI super-resolution models (Real-ESRGAN, Nomos, RealPLKSR and others) on your
       GPU, with a CPU fallback. Free software under the AGPL-3.0-or-later license.</p>
     <div class="cta">
       <a class="btn primary" href="https://github.com/inalto/scaleup/releases/latest">Download</a>
@@ -121,13 +121,13 @@
       </figure>
       <figure>
         <a href="img/idle.png"><img src="img/idle.png" loading="lazy"
-          alt="The ScaleUP window at start, with the model, scale, format and quality settings in the sidebar."></a>
-        <figcaption><b>Ready.</b> Model, scale, format and quality sit in the sidebar.</figcaption>
+          alt="The ScaleUP window at start, with the model, size, format and quality settings in the sidebar."></a>
+        <figcaption><b>Ready.</b> Model, size, format and quality sit in the sidebar.</figcaption>
       </figure>
       <figure>
         <a href="img/running-batch.png"><img src="img/running-batch.png" loading="lazy"
           alt="A batch run in progress, with a progress bar in the status bar."></a>
-        <figcaption><b>Batch run.</b> Select a folder to upscale every image in it.</figcaption>
+        <figcaption><b>Batch run.</b> Open a folder to upscale every image in it.</figcaption>
       </figure>
       <figure>
         <a href="img/models-dialog.png"><img src="img/models-dialog.png" loading="lazy"
@@ -151,9 +151,9 @@
       <div class="card"><h3>Runs on your GPU</h3>
         <p>ONNX Runtime with CUDA, DirectML or CoreML, or a pure-Rust <code>wgpu</code> backend on Vulkan, Metal
           and DX12. If the GPU fails to start, the run continues on the CPU.</p></div>
-      <div class="card"><h3>Many model formats</h3>
-        <p>ONNX files, ncnn <code>.param</code>/<code>.bin</code> pairs and PyTorch <code>.pth</code> or
-          <code>.safetensors</code> weights of the supported architectures, with no Python.</p></div>
+      <div class="card"><h3>Many models and formats</h3>
+        <p>Upscalers for photos, anime and text, 1&times; models that remove noise and JPEG artefacts, and ONNX files,
+          ncnn <code>.param</code>/<code>.bin</code> pairs or PyTorch <code>.pth</code> or <code>.safetensors</code> weights, with no Python.</p></div>
       <div class="card"><h3>OpenModelDB built in</h3>
         <p>Browse, install and verify the models of OpenModelDB from the app or with
           <code>scaleup hub</code>.</p></div>
@@ -164,7 +164,7 @@
         <p>The command line accepts the same flags as <code>upscayl-bin</code>, so existing scripts keep
           working.</p></div>
       <div class="card"><h3>Large images</h3>
-        <p>Images are cut into overlapping tiles, so the whole picture never has to fit in GPU memory.</p></div>
+        <p>Images are cut into overlapping tiles, blended where the model needs it, so the whole picture never has to fit in GPU memory.</p></div>
     </div>
   </div>
 </section>
