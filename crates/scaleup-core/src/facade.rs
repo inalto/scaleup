@@ -11,9 +11,9 @@ use crate::backend::{
 use crate::extend::{ExtendOptions, Fill, Margins, outpaint, pad_canvas};
 use crate::image32::Image32;
 use crate::io::{OutputFormat, load_image_with_icc, save_image_with_icc};
-use crate::pipeline::{CancelToken, Phase, Progress, UpscaleOptions, upscale};
+use crate::pipeline::{CancelToken, Phase, Progress, UpscaleOptions, finish, upscale};
 use crate::registry::{InpaintLayout, ModelKind, Registry, scale_from_name};
-use crate::resize::{resize_rgba, size_plan};
+use crate::resize::size_plan;
 use crate::tiling::{auto_tile_size, room_for_overlap, tile_grid};
 use crate::{Result, ScaleUpError};
 
@@ -243,8 +243,8 @@ impl Upscaler {
     /// aspect the image already has) skip extension entirely.
     ///
     /// `model == None` extends without upscaling: the output is the extended image at its own size,
-    /// and `opts.output_scale`, `opts.output_width`, `opts.output_height`, `opts.tta` and
-    /// `job.double` are ignored. With no model, `job.extend` must be set (`InvalidOption`
+    /// and `opts.output_scale`, `opts.output_width`, `opts.output_height`, `opts.tta`,
+    /// `opts.sharpen` and `job.double` are ignored. With no model, `job.extend` must be set (`InvalidOption`
     /// otherwise).
     ///
     /// Phases come in the order `Loading, Extending, Upscaling, Resizing, Saving`, each only when it
@@ -348,6 +348,8 @@ impl Upscaler {
             output_scale: None,
             output_width: None,
             output_height: None,
+            // Once, on the final image, not on what the second pass reads.
+            sharpen: 0,
             ..opts.clone()
         };
         let alpha = input.pixels().any(|p| p[3] != 255);
@@ -385,11 +387,7 @@ impl Upscaler {
             },
             cancel,
         )?;
-        if second.dimensions() == target {
-            return Ok(second);
-        }
-        progress(Progress::Phase(Phase::Resizing));
-        Ok(resize_rgba(&second, target.0, target.1))
+        Ok(finish(second, target, opts, progress))
     }
 
     /// Output path for `input` in `out_dir`: `<stem>_scaleup_<s>x_<model_id>.<ext>`, or
@@ -881,6 +879,39 @@ mod tests {
             .filter(|n| n.starts_with("cancelled"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn double_sharpens_only_the_final_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = cpu_upscaler(dir.path());
+        let model = up.load(&fixture(), &mut |_, _| {}).unwrap();
+        let input = write_input(dir.path(), 5, 4);
+        let run = |name: &str, sharpen: u8| {
+            let output = dir.path().join(name);
+            let j = FileJob {
+                double: true,
+                ..job(input.clone(), output.clone())
+            };
+            let opts = UpscaleOptions {
+                output_scale: Some(3),
+                sharpen,
+                ..UpscaleOptions::default()
+            };
+            up.run_file(
+                Some(model.as_ref()),
+                None,
+                &j,
+                &opts,
+                &mut |_| {},
+                &CancelToken::new(),
+            )
+            .unwrap();
+            load_image(&output).unwrap()
+        };
+        let mut want = run("plain.png", 0);
+        crate::sharpen::sharpen(&mut want, 1.0);
+        assert_eq!(run("sharp.png", 100), want);
     }
 
     fn right(px: u32, fill: Fill) -> ExtendOptions {

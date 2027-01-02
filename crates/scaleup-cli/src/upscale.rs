@@ -275,6 +275,7 @@ fn run(
             output_scale: up.scale,
             output_width: up.width,
             output_height: up.height,
+            sharpen: up.sharpen,
         },
         None => UpscaleOptions::default(),
     };

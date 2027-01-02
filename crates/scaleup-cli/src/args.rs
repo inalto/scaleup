@@ -251,6 +251,9 @@ pub struct UpscaleOpts {
     /// Run the model twice
     #[arg(long)]
     pub double: bool,
+    /// Sharpen the result, 0 (off) to 100
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub sharpen: u8,
     #[command(flatten)]
     pub canvas: CanvasArgs,
     /// Accepted for upscayl-bin compatibility, ignored

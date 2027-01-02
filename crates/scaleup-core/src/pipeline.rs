@@ -1,4 +1,4 @@
-//! The backend-agnostic `upscale()` pipeline: tiling, alpha, TTA, resize, progress and cancellation.
+//! The backend-agnostic `upscale()` pipeline: tiling, alpha, TTA, resize, sharpening, progress and cancellation.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,6 +8,7 @@ use image::{Rgba, RgbaImage};
 use crate::backend::{DeviceKind, Model};
 use crate::image32::Image32;
 use crate::resize::{resize_rgba, size_plan};
+use crate::sharpen::sharpen;
 use crate::tiling::{auto_tile_size, room_for_overlap, run_tiled_into, tile_grid};
 use crate::tta::TtaModel;
 use crate::{Result, ScaleUpError};
@@ -40,6 +41,9 @@ pub struct UpscaleOptions {
     /// Final height in pixels (width keeps the aspect ratio); overrides `output_scale`. Not
     /// together with `output_width`.
     pub output_height: Option<u32>,
+    /// Sharpening of the finished image in percent, 0 (off) to 100; more counts as 100. See
+    /// [`crate::sharpen::sharpen`].
+    pub sharpen: u8,
 }
 
 impl UpscaleOptions {
@@ -187,11 +191,24 @@ pub fn upscale(
         pass(&gray, per_pass, 3..4, progress)?;
     }
 
-    if out.dimensions() == target {
-        return Ok(out);
-    }
-    progress(Progress::Phase(Phase::Resizing));
-    Ok(resize_rgba(&out, target.0, target.1))
+    Ok(finish(out, target, opts, progress))
+}
+
+/// What follows the model passes: the resize to `target`, if needed, then the sharpening.
+pub(crate) fn finish(
+    image: RgbaImage,
+    target: (u32, u32),
+    opts: &UpscaleOptions,
+    progress: &mut dyn FnMut(Progress),
+) -> RgbaImage {
+    let mut image = if image.dimensions() == target {
+        image
+    } else {
+        progress(Progress::Phase(Phase::Resizing));
+        resize_rgba(&image, target.0, target.1)
+    };
+    sharpen(&mut image, f32::from(opts.sharpen) / 100.0);
+    image
 }
 
 #[cfg(test)]
@@ -222,6 +239,32 @@ mod tests {
             );
             crate::backend::fake::NearestModel { scale: 2 }.run(tile)
         }
+    }
+
+    #[test]
+    fn sharpening_comes_after_the_resize() {
+        let img = RgbaImage::from_fn(12, 10, |x, y| {
+            let v = if x < 6 { 70 } else { 180 };
+            Rgba([v, v, (y * 20) as u8, 255])
+        });
+        let run = |sharpen: u8| {
+            upscale(
+                &crate::backend::fake::NearestModel { scale: 4 },
+                &img,
+                &UpscaleOptions {
+                    output_scale: Some(2),
+                    sharpen,
+                    ..UpscaleOptions::default()
+                },
+                &mut |_| {},
+                &CancelToken::new(),
+            )
+            .unwrap()
+        };
+        let mut want = run(0);
+        crate::sharpen::sharpen(&mut want, 0.4);
+        assert_ne!(want, run(0));
+        assert_eq!(run(40), want);
     }
 
     #[test]

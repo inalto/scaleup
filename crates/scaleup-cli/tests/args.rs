@@ -75,3 +75,19 @@ fn height_is_accepted_and_must_be_positive() {
         .code(1)
         .stderr(predicate::str::contains("--height"));
 }
+
+#[test]
+fn sharpen_takes_0_to_100() {
+    for value in ["0", "100"] {
+        scaleup()
+            .args(["-i", "definitely-missing.png", "-o", "out.png", "-g", "cpu"])
+            .args(["--sharpen", value])
+            .assert()
+            .code(2);
+    }
+    scaleup()
+        .args(["-i", "x", "-o", "y", "--sharpen", "101"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("--sharpen"));
+}

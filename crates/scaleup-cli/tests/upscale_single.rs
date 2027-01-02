@@ -126,3 +126,18 @@ fn height_sets_the_exact_size_and_the_name() {
     let result = out.join("pic_scaleup_h6px_nearest2x.png");
     assert_eq!(image::open(result).unwrap().to_rgba8().dimensions(), (6, 6));
 }
+
+#[test]
+fn sharpen_changes_the_output_only_above_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.png");
+    write_png(&input);
+    let run = |name: &str, extra: &[&str]| {
+        let out = dir.path().join(name);
+        base(&input, &out).args(extra).assert().code(0);
+        image::open(out).unwrap().to_rgba8()
+    };
+    let plain = run("plain.png", &[]);
+    assert_eq!(run("zero.png", &["--sharpen", "0"]), plain);
+    assert_ne!(run("full.png", &["--sharpen", "100"]), plain);
+}
