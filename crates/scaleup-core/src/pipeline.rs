@@ -7,7 +7,7 @@ use image::{Rgba, RgbaImage};
 
 use crate::backend::{DeviceKind, Model};
 use crate::image32::Image32;
-use crate::resize::{resize_rgba, target_size};
+use crate::resize::{resize_rgba, size_plan};
 use crate::tiling::{auto_tile_size, room_for_overlap, run_tiled_into, tile_grid};
 use crate::tta::TtaModel;
 use crate::{Result, ScaleUpError};
@@ -33,13 +33,28 @@ pub struct UpscaleOptions {
     pub tile_overlap: Option<u32>,
     /// Average over 8 dihedral variants (8× slower, slightly better).
     pub tta: bool,
-    /// Final scale 2, 3 or 4; `None` = the model's scale.
+    /// Final scale 2, 3 or 4; `None` = the model's own scale (also 1, for a 1x model).
     pub output_scale: Option<u32>,
     /// Final width in pixels (height keeps the aspect ratio); overrides `output_scale`.
     pub output_width: Option<u32>,
+    /// Final height in pixels (width keeps the aspect ratio); overrides `output_scale`. Not
+    /// together with `output_width`.
+    pub output_height: Option<u32>,
 }
 
 impl UpscaleOptions {
+    /// These options as [`crate::facade::Upscaler::output_name_for`] should read them for a model
+    /// of `model_scale`: with no size asked for, the result has the model's own scale, which is then
+    /// named instead of the guess from the model id. Not for running: a scale of 1 is not an
+    /// `output_scale` to ask for.
+    pub fn for_naming(&self, model_scale: u32) -> UpscaleOptions {
+        let sized = self.output_width.is_some() || self.output_height.is_some();
+        UpscaleOptions {
+            output_scale: self.output_scale.or((!sized).then_some(model_scale)),
+            ..self.clone()
+        }
+    }
+
     /// The overlap to use with `model`.
     pub fn overlap_for(&self, model: &dyn Model) -> u32 {
         self.tile_overlap
@@ -108,7 +123,7 @@ pub fn upscale(
             "image has zero width or height".into(),
         ));
     }
-    let target = target_size(w, h, model.scale(), opts.output_scale, opts.output_width)?;
+    let target = size_plan(w, h, model.scale(), false, opts)?.size;
     let overlap = opts.overlap_for(model);
     let tile = if opts.tile_size == 0 {
         room_for_overlap(auto_tile_size(DeviceKind::Cpu, None), overlap)

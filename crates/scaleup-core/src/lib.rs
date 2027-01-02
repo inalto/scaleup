@@ -30,6 +30,7 @@ pub use pipeline::{CancelToken, Phase, Progress, UpscaleOptions, upscale};
 pub use registry::{
     InpaintLayout, ModelEntry, ModelKind, OutputRange, Registry, ResolvedModel, scale_from_name,
 };
+pub use resize::{SizePlan, size_plan};
 
 /// Compiles the README example as a doctest.
 #[cfg(doctest)]

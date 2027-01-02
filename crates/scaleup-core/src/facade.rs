@@ -13,7 +13,7 @@ use crate::image32::Image32;
 use crate::io::{OutputFormat, load_image_with_icc, save_image_with_icc};
 use crate::pipeline::{CancelToken, Phase, Progress, UpscaleOptions, upscale};
 use crate::registry::{InpaintLayout, ModelKind, Registry, scale_from_name};
-use crate::resize::{resize_rgba, target_size};
+use crate::resize::{resize_rgba, size_plan};
 use crate::tiling::{auto_tile_size, room_for_overlap, tile_grid};
 use crate::{Result, ScaleUpError};
 
@@ -243,8 +243,9 @@ impl Upscaler {
     /// aspect the image already has) skip extension entirely.
     ///
     /// `model == None` extends without upscaling: the output is the extended image at its own size,
-    /// and `opts.output_scale`, `opts.output_width`, `opts.tta` and `job.double` are ignored. With no
-    /// model, `job.extend` must be set (`InvalidOption` otherwise).
+    /// and `opts.output_scale`, `opts.output_width`, `opts.output_height`, `opts.tta` and
+    /// `job.double` are ignored. With no model, `job.extend` must be set (`InvalidOption`
+    /// otherwise).
     ///
     /// Phases come in the order `Loading, Extending, Upscaling, Resizing, Saving`, each only when it
     /// applies. The AI fill reports one tile per window; the upscale then counts its own tiles from
@@ -330,7 +331,8 @@ impl Upscaler {
     }
 
     /// Two model passes at the model's scale, then one resize. With `output_scale = s` the result is
-    /// `s²` times the input; with `output_width` it is that width. Tile progress spans both passes.
+    /// `s²` times the input; with `output_width` or `output_height` that side is exact. Tile
+    /// progress spans both passes.
     fn upscale_twice(
         &self,
         model: &dyn Model,
@@ -341,16 +343,11 @@ impl Upscaler {
     ) -> Result<image::RgbaImage> {
         let (w, h) = input.dimensions();
         let s = model.scale();
-        let target = match opts.output_width {
-            Some(_) => target_size(w, h, s, opts.output_scale, opts.output_width)?,
-            None => {
-                let f = target_size(1, 1, s, opts.output_scale, None)?.0;
-                (w * f * f, h * f * f)
-            }
-        };
+        let target = size_plan(w, h, s, true, opts)?.size;
         let pass_opts = UpscaleOptions {
             output_scale: None,
             output_width: None,
+            output_height: None,
             ..opts.clone()
         };
         let alpha = input.pixels().any(|p| p[3] != 255);
@@ -396,8 +393,9 @@ impl Upscaler {
     }
 
     /// Output path for `input` in `out_dir`: `<stem>_scaleup_<s>x_<model_id>.<ext>`, or
-    /// `<stem>_scaleup_<w>px_<model_id>.<ext>` with a custom width. Without an explicit output scale,
-    /// `s` comes from the model id (Upscayl's name rule). See [`Upscaler::output_name_for`] for jobs
+    /// `<stem>_scaleup_<w>px_<model_id>.<ext>` with a custom width (`h<h>px` with a custom height).
+    /// Without an explicit output scale, `s` comes from the model id ([`scale_from_name`]); a caller
+    /// that knows the model's real scale passes [`UpscaleOptions::for_naming`]. See [`Upscaler::output_name_for`] for jobs
     /// that extend the canvas.
     pub fn output_name(
         input: &Path,
@@ -442,10 +440,11 @@ impl Upscaler {
         };
         let tail = match model_id.map(name_part) {
             Some(model_id) => {
-                let size = match (opts.output_width, opts.output_scale) {
-                    (Some(w), _) => format!("{w}px"),
-                    (None, Some(s)) => format!("{s}x"),
-                    (None, None) => format!("{}x", scale_from_name(&model_id)),
+                let size = match (opts.output_width, opts.output_height, opts.output_scale) {
+                    (Some(w), _, _) => format!("{w}px"),
+                    (None, Some(h), _) => format!("h{h}px"),
+                    (None, None, Some(s)) => format!("{s}x"),
+                    (None, None, None) => format!("{}x", scale_from_name(&model_id)),
                 };
                 format!("{ext}_{size}_{model_id}")
             }
@@ -591,6 +590,83 @@ mod tests {
             ),
             out.join("b_scaleup_2x_realesrgan-x2plus.webp")
         );
+    }
+
+    #[test]
+    fn output_names_carry_the_real_scale_and_the_exact_height() {
+        let name = |id: &str, opts: &UpscaleOptions| {
+            Upscaler::output_name(
+                Path::new("a.png"),
+                Path::new("out"),
+                id,
+                opts,
+                OutputFormat::Png,
+            )
+        };
+        let out = |n: &str| Path::new("out").join(n);
+        let none = UpscaleOptions::default();
+        assert_eq!(name("1xDeJPG", &none), out("a_scaleup_1x_1xDeJPG.png"));
+        // The id says nothing: the model's real scale decides.
+        assert_eq!(
+            name("dejpg", &none.for_naming(1)),
+            out("a_scaleup_1x_dejpg.png")
+        );
+        // An explicit scale or size wins over the model's.
+        let two = UpscaleOptions {
+            output_scale: Some(2),
+            ..none.clone()
+        };
+        assert_eq!(
+            name("dejpg", &two.for_naming(1)),
+            out("a_scaleup_2x_dejpg.png")
+        );
+        let high = UpscaleOptions {
+            output_height: Some(1080),
+            ..none.clone()
+        };
+        assert_eq!(
+            name("dejpg", &high.for_naming(1)),
+            out("a_scaleup_h1080px_dejpg.png")
+        );
+        let wide = UpscaleOptions {
+            output_width: Some(1920),
+            ..none.clone()
+        };
+        assert_eq!(wide.for_naming(1), wide);
+    }
+
+    #[test]
+    fn run_file_with_a_1x_model_and_an_exact_height() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = cpu_upscaler(dir.path());
+        let model = crate::backend::fake::NearestModel { scale: 1 };
+        let input = write_input(dir.path(), 5, 4);
+        for (name, height, double, size) in [
+            ("own.png", None, false, (5, 4)),
+            ("own2.png", None, true, (5, 4)),
+            ("high.png", Some(8), false, (10, 8)),
+            ("high2.png", Some(2), true, (3, 2)),
+        ] {
+            let job = FileJob {
+                double,
+                ..job(input.clone(), dir.path().join(name))
+            };
+            let opts = UpscaleOptions {
+                output_height: height,
+                ..UpscaleOptions::default()
+            };
+            let out = up
+                .run_file(
+                    Some(&model),
+                    None,
+                    &job,
+                    &opts,
+                    &mut |_| {},
+                    &CancelToken::new(),
+                )
+                .unwrap();
+            assert_eq!(load_image(&out).unwrap().dimensions(), size, "{name}");
+        }
     }
 
     #[test]

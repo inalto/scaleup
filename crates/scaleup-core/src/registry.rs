@@ -585,13 +585,25 @@ fn download_verified(
     Ok(())
 }
 
-/// Upscayl's rule: `x2`/`2x` → 2, `x3`/`3x` → 3, anything else → 4 (case-insensitive).
+/// Upscayl's rule: `x2`/`2x` → 2, `x3`/`3x` → 3, anything else → 4 (case-insensitive), plus
+/// `x1`/`1x` → 1 for restoration models, where the 1 is a number of its own and the name says no
+/// 4.
 pub fn scale_from_name(name: &str) -> u32 {
     let n = name.to_ascii_lowercase();
+    let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
     if n.contains("x2") || n.contains("2x") {
         2
     } else if n.contains("x3") || n.contains("3x") {
         3
+    } else if n.contains("x4") || n.contains("4x") {
+        4
+    } else if n
+        .match_indices("1x")
+        .any(|(i, _)| !digit(n[..i].chars().next_back()))
+        || n.match_indices("x1")
+            .any(|(i, _)| !digit(n[i + 2..].chars().next()))
+    {
+        1
     } else {
         4
     }
@@ -1158,6 +1170,14 @@ mod tests {
         assert_eq!(scale_from_name("model_X3.onnx"), 3);
         assert_eq!(scale_from_name("2X-thing"), 2);
         assert_eq!(scale_from_name("plain"), 4);
+        assert_eq!(scale_from_name("1xDeJPG_realplksr"), 1);
+        assert_eq!(scale_from_name("denoise-x1"), 1);
+        assert_eq!(scale_from_name("1X_DeH264.onnx"), 1);
+        // Not a 1: part of a longer number, or a name that also says 4.
+        assert_eq!(scale_from_name("model_x16"), 4);
+        assert_eq!(scale_from_name("11x-thing"), 4);
+        assert_eq!(scale_from_name("4x_net_x1"), 4);
+        assert_eq!(scale_from_name("realesr-general-x4v3"), 4);
     }
 
     #[test]
