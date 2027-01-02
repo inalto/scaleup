@@ -8,6 +8,11 @@ updates:
       rust-dependencies:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+    ignore:
+      # egui-wgpu (through eframe) pins the wgpu major: a newer one here would build two copies.
+      # Move it together with eframe.
+      - dependency-name: wgpu
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: github-actions
     directory: "/"

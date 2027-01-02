@@ -75,7 +75,7 @@ impl AboutDialog {
                     };
                     let image =
                         egui::Image::from_texture(egui::load::SizedTexture::from_handle(texture))
-                            .fit_to_exact_size(texture.size_vec2() * LOGO_SCALE)
+                            .fit_to_exact_size(texture.resolution_vec2() * LOGO_SCALE)
                             .alt_text("Martini Multimedia")
                             .sense(egui::Sense::click());
                     let clicked = ui
