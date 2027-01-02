@@ -287,11 +287,15 @@ fn is_pasted(input: &Path) -> bool {
 
 /// Where the results go: the chosen folder, else the one beside the input.
 fn save_to(ui: &mut egui::Ui, st: &mut AppState) {
-    // A pasted image has no folder of its own: say where its results really go.
-    let pasted = match &st.mode {
-        Some(Mode::Single(p)) if is_pasted(p) => Some(st.settings.output_dir_for(p)),
-        _ => None,
+    // The results of an image in the temp folder (a pasted one) go elsewhere: say where.
+    let beside = match &st.mode {
+        Some(Mode::Single(p)) => p.parent().map(Path::to_path_buf),
+        Some(Mode::Batch(p)) => Some(p.clone()),
+        None => None,
     };
+    let elsewhere = beside
+        .map(|dir| (st.settings.output_dir_for(&dir.join("image")), dir))
+        .and_then(|(results, dir)| (results != dir).then_some(results));
     let s = &mut st.settings;
     ui.horizontal(|ui| {
         row_label(ui, "Save to");
@@ -308,7 +312,7 @@ fn save_to(ui: &mut egui::Ui, st: &mut AppState) {
             s.output_dir = None;
         }
     });
-    match s.output_dir.as_ref().or(pasted.as_ref()) {
+    match s.output_dir.as_ref().or(elsewhere.as_ref()) {
         Some(d) => {
             let full = d.to_string_lossy();
             ui.label(elide_middle(&full, 36))
@@ -697,7 +701,7 @@ fn extend_section(
         ui.add_sized(size, button)
     });
     if resp
-        .on_hover_text("Extends the canvas without upscaling. Upscale does both.")
+        .on_hover_text("Extends the canvas without upscaling.")
         .on_disabled_hover_text(blocker.unwrap_or_default())
         .clicked()
     {
@@ -1600,6 +1604,20 @@ mod tests {
         harness.get_by_label("Pasted image");
         harness.get_by_label(&elide_middle(&dir.to_string_lossy(), 36));
         assert!(harness.query_by_label("Same folder as the input").is_none());
+    }
+
+    #[test]
+    fn save_to_names_the_folder_for_anything_in_the_temp_folder() {
+        let temp = std::env::temp_dir();
+        for mode in [Mode::Single(temp.join("photo.png")), Mode::Batch(temp)] {
+            let mut st = opened(Settings::default());
+            st.mode = Some(mode);
+            let harness = sidebar(st);
+            let dir = crate::paste::results_dir();
+            harness.get_by_label(&elide_middle(&dir.to_string_lossy(), 36));
+            assert!(harness.query_by_label("Same folder as the input").is_none());
+            assert!(harness.query_by_label("Pasted image").is_none());
+        }
     }
 
     #[test]

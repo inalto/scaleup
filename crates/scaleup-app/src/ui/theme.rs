@@ -202,7 +202,6 @@ pub fn primary_button<'a>(text: &str) -> egui::Button<'a> {
 
 /// A link that is as tall as a button, so it is as easy to hit. It has no frame until the
 /// pointer is over it or it has the focus.
-#[allow(dead_code)] // For the views that still use `ui.link`.
 pub fn link_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let color = ui.visuals().hyperlink_color;
     let height = ui.spacing().interact_size.y;

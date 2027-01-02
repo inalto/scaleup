@@ -65,11 +65,19 @@ pub struct Toasts {
 }
 
 impl Toasts {
-    /// Adds a message. An error already on screen is not repeated.
+    /// Adds a message. An error already on screen is not repeated; one only counted under the
+    /// others comes back as the newest.
     pub fn push(&mut self, toast: Toast) {
+        if toast.kind == ToastKind::Error
+            && let Some(i) = self.active.iter().position(|a| a.toast == toast)
+        {
+            if i + MAX_VISIBLE >= self.active.len() {
+                return;
+            }
+            self.active.remove(i);
+        }
         let left = match toast.kind {
             ToastKind::Success => Some(SUCCESS_TIME),
-            ToastKind::Error if self.active.iter().any(|a| a.toast == toast) => return,
             ToastKind::Error => None,
         };
         self.active.push(Active {
@@ -274,6 +282,15 @@ mod tests {
         assert_eq!(h.state().1, Some(ToastAction::OpenLog));
         assert_eq!(h.state().0.texts(), ["Error 3", "Error 4", "Error 5"]);
         assert!(h.query_by_label("and 2 more in the Log").is_none());
+    }
+
+    #[test]
+    fn an_error_hidden_by_newer_ones_shows_when_it_happens_again() {
+        let mut toasts = Toasts::default();
+        for n in [1, 2, 3, 4, 1] {
+            toasts.push(Toast::error(format!("Error {n}")));
+        }
+        assert_eq!(toasts.texts(), ["Error 2", "Error 3", "Error 4", "Error 1"]);
     }
 
     #[test]

@@ -341,7 +341,7 @@ fn pick_model_file() -> Option<PathBuf> {
 /// Content, goal, speed, the (commercial, runnable) toggles and the installed generation.
 type RecommendKey = (Content, Goal, SpeedPref, (bool, bool), u64);
 
-/// The question and answers of the "Recommend…" window.
+/// The question and answers of the "Help me choose…" window.
 struct RecommendState {
     open: bool,
     content: Content,
@@ -478,7 +478,6 @@ impl HubDialog {
 
     /// Closes the window in front: the recommendations if they show, else the browser itself.
     /// Returns whether anything closed.
-    #[cfg_attr(not(test), allow(dead_code))] // For the app's Esc handling.
     pub fn close_top(&mut self) -> bool {
         if !self.open {
             return false;

@@ -274,7 +274,6 @@ impl Settings {
     /// Extend. With Extend on it is [`Settings::extend_summary`]; otherwise `1200×800 to
     /// 4800×3200`, or for a folder (`source` is `None`) `Each image 4×` or `Each image 1920 px
     /// wide`. `None` when a run neither upscales nor extends.
-    #[allow(dead_code)] // For the sidebar's Output section.
     pub fn output_summary(&self, source: Option<[u32; 2]>) -> Option<Result<String, String>> {
         if self.extend_enabled {
             return self.extend_summary(source);
@@ -683,8 +682,8 @@ pub struct AppState {
     pub try_several: TrySeveral,
     /// The run in progress is a Try several queue: its end says how many fills finished.
     pub fill_queue: bool,
-    /// The furthest the run in progress has got (`0..=1`), so that the overall progress never
-    /// goes back when a phase starts counting again. Zero outside a run.
+    /// The furthest the run in progress has got (`0..=1`), so that the overall progress does not
+    /// go back with every phase: see [`AppState::overall_progress`]. Zero outside a run.
     pub progress_floor: f32,
 }
 
@@ -728,7 +727,13 @@ fn reduce(state: &mut AppState, ev: WorkerEvent) -> Option<Toast> {
             // A queue's fills are one file each: every fill counts from zero again.
             let new_fill = matches!(&state.status, Status::Running { phase: old, .. }
                 if fill_prefix(old) != fill_prefix(&phase));
-            if new_fill {
+            // The extension of a single image ends at 100%: the upscaling after it has to count
+            // from zero, or the whole of it would read 100%.
+            let upscale_after_extend = files <= 1
+                && phase.ends_with("Upscaling")
+                && matches!(&state.status, Status::Running { phase: old, .. }
+                    if old.ends_with("Extending"));
+            if new_fill || upscale_after_extend {
                 state.progress_floor = 0.0;
             }
             state.status = Status::Running {
@@ -903,8 +908,9 @@ pub fn with_extend_of(settings: &Settings, step: &Settings) -> Settings {
 }
 
 impl AppState {
-    /// How far the whole run or download is, `0..=1`, never going back within a run.
-    #[allow(dead_code)] // For the status bar and the stage.
+    /// How far the run or download is, `0..=1`. Within a run it only goes back where a full count
+    /// starts again: at each fill of a queue, and when a single image is upscaled after it was
+    /// extended.
     pub fn overall_progress(&self) -> Option<f32> {
         let now = self.status.overall()?;
         Some(match self.status {
@@ -987,7 +993,6 @@ fn fill_prefix(phase: &str) -> Option<&str> {
 
 /// The time left for a run that is `fraction` done after `elapsed_s` seconds: `about 25 s left`
 /// (in steps of 5 s) or `about 3 min left`. `None` while there is too little to go by.
-#[allow(dead_code)] // For the status bar and the stage.
 pub fn eta_text(elapsed_s: f32, fraction: f32) -> Option<String> {
     if elapsed_s < 3.0 || fraction < 0.05 {
         return None;
@@ -2175,6 +2180,30 @@ mod tests {
         assert_eq!(st.overall_progress(), None);
         // The next run starts low again.
         assert_eq!(progress(&mut st, 0, 1, 10.0, "Upscaling"), 0.1);
+    }
+
+    #[test]
+    fn upscaling_an_extended_image_counts_from_zero() {
+        for prefix in ["", "Fill 1 of 2: "] {
+            let mut st = AppState::default();
+            let mut progress = |percent, phase: &str| {
+                apply_event(
+                    &mut st,
+                    WorkerEvent::Progress {
+                        file: 0,
+                        files: 1,
+                        percent,
+                        phase: format!("{prefix}{phase}"),
+                    },
+                );
+                st.overall_progress().unwrap()
+            };
+            assert_eq!(progress(100.0, "Extending"), 1.0);
+            assert_eq!(progress(0.0, "Upscaling"), 0.0);
+            assert_eq!(progress(30.0, "Upscaling"), 0.3);
+            assert_eq!(progress(0.0, "Upscaling"), 0.3);
+            assert_eq!(progress(100.0, "Saving"), 1.0);
+        }
     }
 
     #[test]
